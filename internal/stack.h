@@ -17,6 +17,8 @@ public:
       throw std::bad_alloc();
     }
   }
+  StackMem(const StackMem&) = delete;
+  StackMem& operator=(const StackMem&) = delete;
   ~StackMem() {
     free(stack_buffer);
     stack_buffer = nullptr;

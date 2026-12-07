@@ -68,6 +68,27 @@ struct co_epoll_res {
   struct kevent *eventlist;
 };
 
+static uint32_t NativeEvents(short events) {
+  uint32_t native = 0;
+  if (events & POLLIN) native |= EPOLLIN;
+  if (events & POLLOUT) native |= EPOLLOUT;
+  if (events & POLLERR) native |= EPOLLERR;
+  if (events & POLLHUP) native |= EPOLLHUP;
+  if (events & POLLRDNORM) native |= EPOLLRDNORM;
+  if (events & POLLWRNORM) native |= EPOLLWRNORM;
+  return native;
+}
+static short PollEvents(uint32_t events) {
+  short result = 0;
+  if (events & EPOLLIN) result |= POLLIN;
+  if (events & EPOLLOUT) result |= POLLOUT;
+  if (events & EPOLLERR) result |= POLLERR;
+  if (events & EPOLLHUP) result |= POLLHUP;
+  if (events & EPOLLRDNORM) result |= POLLRDNORM;
+  if (events & EPOLLWRNORM) result |= POLLWRNORM;
+  return result;
+}
+
 
 #if !defined(__APPLE__) && !defined(__FreeBSD__)
 
@@ -131,20 +152,31 @@ public:
     return 0;
   }
   inline int set(int fd, const void *ptr) {
+    if (fd < 0) {
+      errno = EINVAL;
+      return -1;
+    }
     int idx = fd / row_size;
-    if (idx < 0 || idx >= sizeof(m_pp) / sizeof(m_pp[0])) {
-      assert(__LINE__ == 0);
-      return -__LINE__;
+    if (idx >= static_cast<int>(sizeof(m_pp) / sizeof(m_pp[0]))) {
+      errno = EINVAL;
+      return -1;
     }
     if (!m_pp[idx]) {
       m_pp[idx] = (void **)calloc(1, sizeof(void *) * col_size);
+      if (!m_pp[idx]) {
+        errno = ENOMEM;
+        return -1;
+      }
     }
     m_pp[idx][fd % col_size] = (void *)ptr;
     return 0;
   }
   inline void *get(int fd) {
+    if (fd < 0) {
+      return nullptr;
+    }
     int idx = fd / row_size;
-    if (idx < 0 || idx >= sizeof(m_pp) / sizeof(m_pp[0])) {
+    if (idx >= static_cast<int>(sizeof(m_pp) / sizeof(m_pp[0]))) {
       return nullptr;
     }
     void **lp = m_pp[idx];
@@ -158,6 +190,7 @@ public:
 struct kevent_pair_t {
   int fire_idx;
   int events;
+  int requested_events;
   uint64_t u64;
   bool active; // Failed cleanup retains storage, but must not dispatch user data.
 };
@@ -191,6 +224,47 @@ static int co_epoll_wait(int epfd, struct co_epoll_res *events, int maxevents,
     }
     if (!ptr->active) continue;
 
+    uint32_t mapped = 0;
+#if defined(__APPLE__)
+    if (EVFILT_READ == kev.filter) {
+      if (ptr->requested_events & EPOLLIN) mapped |= EPOLLIN;
+      if (ptr->requested_events & EPOLLRDNORM) mapped |= EPOLLRDNORM;
+    } else if (EVFILT_WRITE == kev.filter) {
+      if ((kev.flags & EV_EOF) == 0 && (ptr->requested_events & EPOLLOUT)) {
+        mapped |= EPOLLOUT;
+      }
+    }
+    if (kev.flags & EV_EOF) mapped |= EPOLLHUP;
+    if (kev.flags & EV_ERROR) mapped |= EPOLLERR;
+#else
+    // FreeBSD: EVFILT_READ sets EV_EOF on read-direction half-close
+    // (SBS_CANTRCVMORE) even while writing remains open, whereas native poll()
+    // only sets POLLHUP on full hangup and maps so_error per sopoll_generic().
+    // Query native non-blocking poll() on EOF/error kevents for exact revents.
+    if ((kev.flags & (EV_EOF | EV_ERROR)) != 0 || kev.fflags != 0) {
+      struct pollfd pfd{};
+      pfd.fd = static_cast<int>(kev.ident);
+      pfd.events = PollEvents(ptr->requested_events);
+      int pr = 0;
+      do {
+        pr = ::poll(&pfd, 1, 0);
+      } while (pr < 0 && errno == EINTR);
+      if (pr > 0) {
+        mapped = NativeEvents(pfd.revents);
+        if (pfd.revents & POLLNVAL) mapped |= EPOLLERR;
+      } else if (pr < 0) {
+        mapped |= EPOLLERR;
+      }
+      if (kev.flags & EV_ERROR) mapped |= EPOLLERR;
+    } else if (EVFILT_READ == kev.filter) {
+      if (ptr->requested_events & EPOLLIN) mapped |= EPOLLIN;
+      if (ptr->requested_events & EPOLLRDNORM) mapped |= EPOLLRDNORM;
+    } else if (EVFILT_WRITE == kev.filter) {
+      if (ptr->requested_events & EPOLLOUT) mapped |= EPOLLOUT;
+    }
+#endif
+    if (mapped == 0) continue;
+
     struct epoll_event *ev = nullptr;
     if (0 == ptr->fire_idx) {
       ev = events->events + j;
@@ -200,11 +274,12 @@ static int co_epoll_wait(int epfd, struct co_epoll_res *events, int maxevents,
     } else {
       ev = events->events + ptr->fire_idx - 1;
     }
-    if (EVFILT_READ == kev.filter) {
-      ev->events |= EPOLLIN;
-    } else if (EVFILT_WRITE == kev.filter) {
-      ev->events |= EPOLLOUT;
+    ev->events |= mapped;
+#if defined(__APPLE__)
+    if (ev->events & EPOLLHUP) {
+      ev->events &= ~(EPOLLOUT | EPOLLWRNORM);
     }
+#endif
     ev->data.u64 = ptr->u64;
   }
   for (int i = 0; i < ret; i++) {
@@ -212,14 +287,19 @@ static int co_epoll_wait(int epfd, struct co_epoll_res *events, int maxevents,
   }
   return j;
 }
-static int set_filters(int epfd, int fd, kevent_pair_t *ptr, int events) {
+static int set_filters(int epfd, int fd, kevent_pair_t *ptr, int events,
+                       bool clear_read) {
   struct timespec t = {0};
   for (int bit : {EPOLLIN, EPOLLOUT}) {
     if (!((ptr->events | events) & bit)) continue;
     bool adding = (events & bit) != 0;
+    uint16_t flags = adding ? EV_ADD : EV_DELETE;
+    if (adding && bit == EPOLLIN && clear_read) {
+      flags |= EV_CLEAR;
+    }
     struct kevent kev = {0};
     EV_SET(&kev, fd, bit == EPOLLIN ? EVFILT_READ : EVFILT_WRITE,
-           adding ? EV_ADD : EV_DELETE, 0, 0, ptr);
+           flags, 0, 0, ptr);
     int ret;
     do {
       ret = kevent(epfd, &kev, 1, nullptr, 0, &t);
@@ -236,7 +316,7 @@ static int co_epoll_del(int epfd, int fd, clsFdMap *fd_map) {
   if (!ptr)
     return 0;
   ptr->active = false;
-  if (set_filters(epfd, fd, ptr, 0) < 0) return -1;
+  if (set_filters(epfd, fd, ptr, 0, false) < 0) return -1;
   fd_map->clear(fd);
   free(ptr);
   return 0;
@@ -247,7 +327,8 @@ static int co_epoll_ctl(int epfd, int op, int fd, struct epoll_event *ev,
     return co_epoll_del(epfd, fd, fd_map);
   }
 
-  const int flags = (EPOLLIN | EPOLLOUT | EPOLLERR | EPOLLHUP);
+  const int flags = (EPOLLIN | EPOLLOUT | EPOLLERR | EPOLLHUP |
+                     EPOLLRDNORM | EPOLLWRNORM);
   if (ev->events & ~flags) {
     errno = EINVAL;
     return -1;
@@ -264,9 +345,35 @@ static int co_epoll_ctl(int epfd, int op, int fd, struct epoll_event *ev,
   }
 
   ptr = (kevent_pair_t *)calloc(1, sizeof(kevent_pair_t));
-  fd_map->set(fd, ptr);
+  if (!ptr) {
+    errno = ENOMEM;
+    return -1;
+  }
+  if (fd_map->set(fd, ptr) < 0) {
+    int error = errno;
+    free(ptr);
+    errno = error;
+    return -1;
+  }
+  ptr->requested_events = ev->events;
 
-  if (set_filters(epfd, fd, ptr, ev->events) < 0) {
+  bool want_read = (ev->events & (EPOLLIN | EPOLLRDNORM)) != 0;
+  bool want_write = (ev->events & EPOLLOUT) != 0;
+#if defined(__APPLE__)
+  // Match XNU poll(): POLLHUP subscribes to read-direction EOF even when
+  // POLLOUT is also requested (e.g., full send buffer + peer shutdown(SHUT_WR)).
+  // POLLERR alone does not attach EVFILT_READ and times out on normal peer close.
+  bool watch_read_for_hup = !want_read && ((ev->events & EPOLLHUP) != 0);
+#else
+  // FreeBSD: attach EVFILT_READ for HUP/ERR-only waits and filter
+  // half-close EV_EOF via native non-blocking poll() in co_epoll_wait.
+  bool watch_read_for_hup =
+      !want_read && !want_write && ((ev->events & (EPOLLHUP | EPOLLERR)) != 0);
+#endif
+  int target_filters = (want_read || watch_read_for_hup ? EPOLLIN : 0) |
+                       (want_write ? EPOLLOUT : 0);
+
+  if (set_filters(epfd, fd, ptr, target_filters, watch_read_for_hup) < 0) {
     int error = errno;
     co_epoll_del(epfd, fd, fd_map);
     errno = error;
@@ -320,27 +427,6 @@ struct BackendRegistrations : clsFdMap {};
 #else
 struct BackendRegistrations {};
 #endif
-
-static uint32_t NativeEvents(short events) {
-  uint32_t native = 0;
-  if (events & POLLIN) native |= EPOLLIN;
-  if (events & POLLOUT) native |= EPOLLOUT;
-  if (events & POLLERR) native |= EPOLLERR;
-  if (events & POLLHUP) native |= EPOLLHUP;
-  if (events & POLLRDNORM) native |= EPOLLRDNORM;
-  if (events & POLLWRNORM) native |= EPOLLWRNORM;
-  return native;
-}
-static short PollEvents(uint32_t events) {
-  short result = 0;
-  if (events & EPOLLIN) result |= POLLIN;
-  if (events & EPOLLOUT) result |= POLLOUT;
-  if (events & EPOLLERR) result |= POLLERR;
-  if (events & EPOLLHUP) result |= POLLHUP;
-  if (events & EPOLLRDNORM) result |= POLLRDNORM;
-  if (events & EPOLLWRNORM) result |= POLLWRNORM;
-  return result;
-}
 
 struct EpollCtx::Impl {
   BackendRegistrations registrations;

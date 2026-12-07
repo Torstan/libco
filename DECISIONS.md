@@ -1,0 +1,33 @@
+# Design decisions
+
+## Coroutine-managed receive limits
+
+Accepted on 2026-12-08. The socket hook rejects `MSG_WAITALL` and rejects
+ordinary nonempty stream reads when `SO_RCVLOWAT` exceeds one. The
+[compatibility notes](README.md#compatibility-notes) specify the affected calls
+and error.
+
+Emulating `MSG_WAITALL` required the hook to accumulate bytes across wakeups
+and decide when to return a partial result. With a raised receive low-water
+mark, a short read may also complete before the socket reports poll readiness.
+Polling and checking the queued byte count only before suspension missed that
+case when the byte arrived later on macOS.
+
+The hook checks the socket's current low-water mark at read time because callers
+can configure it before enabling hooks. Applications that need a complete
+message can accumulate ordinary reads and handle EOF or timeout themselves.
+Revisit these limits if an application requires transparent emulation and the
+behavior can be verified across the supported socket backends.
+
+## Coroutine-managed priority I/O
+
+Accepted on 2026-12-08. Coroutine-managed `recv` and `recvfrom` reject
+`MSG_OOB`. For a nonzero timeout, `co_poll` and hooked `poll` reject
+`POLLPRI` on any nonnegative fd, even when another requested event is ready.
+Both return `-1` with `errno = EOPNOTSUPP` before suspending. Native receive
+paths and zero-timeout polling keep their platform semantics.
+
+Supporting TCP urgent data required a separate receive wait and a third
+kqueue filter. The read and write filters on the mainline cover the ordinary
+socket operations. Revisit this boundary if an application needs to suspend a
+coroutine until priority data arrives.

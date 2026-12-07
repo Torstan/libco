@@ -3,7 +3,6 @@
 #include "io_backend.h"
 #include "co_routine.h"
 #include <cerrno>
-#include <climits>
 #include <fcntl.h>
 #include <map>
 #include <memory>
@@ -198,18 +197,22 @@ static int co_poll_inner(struct pollfd fds[], nfds_t nfds, int timeout,
                   detail::PollFunc poll_func) {
   // Preserve native readiness/error semantics before using the async backend.
   int ready = poll_func ? poll_func(fds, nfds, 0) : SystemPoll(fds, nfds, 0);
-  if (ready != 0 || timeout == 0) {
+  if (ready < 0 || timeout == 0) {
     return ready;
   }
+  for (nfds_t i = 0; i < nfds; ++i) {
+    if (fds[i].fd >= 0 && (fds[i].events & POLLPRI)) {
+      errno = EOPNOTSUPP;
+      return -1;
+    }
+  }
+  if (ready > 0) return ready;
   EpollCtx *ep_ctx = co_get_epoll_ct();
   if (!ep_ctx) {
     if (errno == 0) {
       errno = ENOMEM;
     }
     return -1;
-  }
-  if (timeout < 0) {
-    timeout = INT_MAX;
   }
 
   std::unique_ptr<PollState> state;
@@ -232,16 +235,20 @@ static int co_poll_inner(struct pollfd fds[], nfds_t nfds, int timeout,
     return -1;
   }
 
-  unsigned long long now = GetTickMS();
-  int ret = poll->timer.Arm(now + timeout);
   int raise_cnt = 0;
-  if (ret != 0) {
-    co_log_err(
-        "CO_ERR: AddItem ret %d now %lld timeout %d arg.expire_time_ms %lld",
-        ret, now, timeout, poll->timer.expire_time_ms);
-    errno = EINVAL;
-    raise_cnt = -1;
-
+  if (timeout > 0) {
+    unsigned long long now = GetTickMS();
+    int ret = poll->timer.Arm(now + static_cast<unsigned long long>(timeout));
+    if (ret != 0) {
+      co_log_err(
+          "CO_ERR: AddItem ret %d now %lld timeout %d arg.expire_time_ms %lld",
+          ret, now, timeout, poll->timer.expire_time_ms);
+      errno = EINVAL;
+      raise_cnt = -1;
+    } else {
+      poll->wait.Suspend();
+      raise_cnt = poll->raise_cnt;
+    }
   } else {
     poll->wait.Suspend();
     raise_cnt = poll->raise_cnt;

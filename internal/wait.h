@@ -14,7 +14,7 @@ public:
   WaitRecord(const WaitRecord&) = delete;
   WaitRecord& operator=(const WaitRecord&) = delete;
   void Suspend();
-  void Complete();
+  bool Complete();
   void SetCleanup(void (*cleanup)(void*) noexcept, void *arg);
 private:
   void Detach() noexcept;

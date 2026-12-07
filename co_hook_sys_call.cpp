@@ -28,6 +28,7 @@ available.
 #include <unistd.h>
 
 #include <errno.h>
+#include <climits>
 #include <netinet/in.h>
 #include <time.h>
 
@@ -160,7 +161,17 @@ static void free_by_fd(int fd) {
 }
 
 static inline int timeval_to_ms(const struct timeval &timeout) {
-  return (timeout.tv_sec * 1000) + (timeout.tv_usec / 1000);
+  if ((timeout.tv_sec == 0 && timeout.tv_usec == 0) ||
+      timeout.tv_sec < 0 || timeout.tv_usec < 0) {
+    return -1;
+  }
+  long long sec_ms = static_cast<long long>(timeout.tv_sec);
+  if (sec_ms > INT_MAX / 1000) {
+    return INT_MAX;
+  }
+  long long total =
+      sec_ms * 1000 + (static_cast<long long>(timeout.tv_usec) + 999) / 1000;
+  return total > INT_MAX ? INT_MAX : static_cast<int>(total);
 }
 
 static inline bool should_bypass_hook(int fd, rpchook_t *snapshot) {
@@ -168,11 +179,96 @@ static inline bool should_bypass_hook(int fd, rpchook_t *snapshot) {
          (snapshot->user_flag & O_NONBLOCK);
 }
 
+static inline bool should_bypass_recv_flags(int flags) {
+  if ((flags & MSG_DONTWAIT) != 0) {
+    return true;
+  }
+#ifdef MSG_ERRQUEUE
+  if ((flags & MSG_ERRQUEUE) != 0) {
+    return true;
+  }
+#endif
+  return false;
+}
+
 static int wait_for_fd(int fd, short events, int timeout_ms) {
   struct pollfd pf = {0};
   pf.fd = fd;
   pf.events = events;
   return poll(&pf, 1, timeout_ms);
+}
+
+static bool is_stream_socket(int fd) {
+  int sock_type = 0;
+  socklen_t len = sizeof(sock_type);
+  return getsockopt(fd, SOL_SOCKET, SO_TYPE, &sock_type, &len) == 0 &&
+         sock_type == SOCK_STREAM;
+}
+
+static bool has_high_rcvlowat(int fd) {
+  int lowat = 1;
+  socklen_t len = sizeof(lowat);
+  return getsockopt(fd, SOL_SOCKET, SO_RCVLOWAT, &lowat, &len) == 0 && lowat > 1;
+}
+
+static bool remaining_timeout_ms(unsigned long long deadline, int *wait_ms) {
+  unsigned long long now = GetTickMS();
+  if (now >= deadline) {
+    return false;
+  }
+  unsigned long long remaining = deadline - now;
+  *wait_ms = remaining > static_cast<unsigned long long>(INT_MAX)
+                 ? INT_MAX
+                 : static_cast<int>(remaining);
+  return true;
+}
+
+template <typename ReadOnce>
+static ssize_t read_with_retry(int fd, int timeout_ms, bool nonblocking_read_once,
+                               ReadOnce read_once) {
+  unsigned long long deadline = 0;
+  bool has_deadline = false;
+  int wait_ms = timeout_ms;
+  bool need_wait = !nonblocking_read_once;
+  for (;;) {
+    bool timed_out = false;
+    if (need_wait) {
+      if (timeout_ms > 0 && !has_deadline) {
+        deadline = GetTickMS() + static_cast<unsigned long long>(timeout_ms);
+        has_deadline = true;
+      }
+      int poll_ret = wait_for_fd(fd, POLLIN | POLLERR | POLLHUP, wait_ms);
+      if (poll_ret < 0) {
+        return -1;
+      }
+      timed_out = poll_ret == 0;
+      if (timed_out && !nonblocking_read_once) {
+        errno = EAGAIN;
+        return -1;
+      }
+    }
+    ssize_t ret = read_once();
+    if (ret >= 0 || (errno != EAGAIN && errno != EWOULDBLOCK)) {
+      return ret;
+    }
+    if (timed_out || (has_deadline && !remaining_timeout_ms(deadline, &wait_ms))) {
+      errno = EAGAIN;
+      return -1;
+    }
+    need_wait = true;
+  }
+}
+
+template <typename RecvOnce>
+static ssize_t recv_with_hook(int fd, size_t length, int flags, int timeout_ms,
+                              RecvOnce recv_once) {
+  if ((flags & (MSG_WAITALL | MSG_OOB)) ||
+      (length != 0 && has_high_rcvlowat(fd) && is_stream_socket(fd))) {
+    errno = EOPNOTSUPP;
+    return -1;
+  }
+  return read_with_retry(fd, timeout_ms, true,
+                         [&] { return recv_once(flags | MSG_DONTWAIT); });
 }
 
 template <typename WriteOnce>
@@ -184,11 +280,20 @@ static ssize_t write_with_retry(int fd, const void *buffer, size_t length,
   if (write_ret == 0) {
     return write_ret;
   }
+  if (write_ret < 0 && errno != EAGAIN && errno != EWOULDBLOCK) {
+    return write_ret;
+  }
   if (write_ret > 0) {
     written += write_ret;
   }
   while (written < length) {
-    wait_for_fd(fd, POLLOUT | POLLERR | POLLHUP, timeout_ms);
+    int poll_ret = wait_for_fd(fd, POLLOUT | POLLERR | POLLHUP, timeout_ms);
+    if (poll_ret <= 0) {
+      if (poll_ret == 0) {
+        errno = EAGAIN;
+      }
+      return written > 0 ? static_cast<ssize_t>(written) : -1;
+    }
     write_ret = write_once((const char *)buffer + written, length - written);
     if (write_ret <= 0) {
       break;
@@ -317,6 +422,7 @@ int close(int fd) {
 }
 ssize_t read(int fd, void *buf, size_t nbyte) {
   HOOK_SYS_FUNC(read);
+  HOOK_SYS_FUNC(recv);
 
   rpchook_t snapshot{};
   rpchook_t *lp = &snapshot;
@@ -324,18 +430,27 @@ ssize_t read(int fd, void *buf, size_t nbyte) {
     ssize_t ret = g_sys_read_func(fd, buf, nbyte);
     return ret;
   }
+  if (nbyte == 0) {
+    return g_sys_read_func(fd, buf, 0);
+  }
   int timeout = timeval_to_ms(lp->read_timeout);
 
-  int pollret = wait_for_fd(fd, POLLIN | POLLERR | POLLHUP, timeout);
-
-  ssize_t readret = g_sys_read_func(fd, (char *)buf, nbyte);
-
-  if (readret < 0) {
-    co_log_err("CO_ERR: read fd %d ret %ld errno %d poll ret %d timeout %d", fd,
-               readret, errno, pollret, timeout);
+  if (is_stream_socket(fd)) {
+    if (has_high_rcvlowat(fd)) {
+      errno = EOPNOTSUPP;
+      return -1;
+    }
+    return read_with_retry(fd, timeout, true,
+                           [fd, buf, nbyte]() {
+                             return g_sys_recv_func(fd, buf, nbyte,
+                                                    MSG_DONTWAIT);
+                           });
   }
 
-  return readret;
+  return read_with_retry(fd, timeout, false,
+                         [fd, buf, nbyte]() {
+                           return g_sys_read_func(fd, (char *)buf, nbyte);
+                         });
 }
 ssize_t write(int fd, const void *buf, size_t nbyte) {
   HOOK_SYS_FUNC(write);
@@ -367,14 +482,14 @@ ssize_t sendto(int socket, const void *message, size_t length, int flags,
 
   rpchook_t snapshot{};
   rpchook_t *lp = &snapshot;
-  if (should_bypass_hook(socket, lp)) {
+  if ((flags & MSG_DONTWAIT) != 0 || should_bypass_hook(socket, lp)) {
     return g_sys_sendto_func(socket, message, length, flags, dest_addr,
                              dest_len);
   }
 
   ssize_t ret =
       g_sys_sendto_func(socket, message, length, flags, dest_addr, dest_len);
-  if (ret < 0 && EAGAIN == errno) {
+  if (ret < 0 && (EAGAIN == errno || EWOULDBLOCK == errno)) {
     int timeout = timeval_to_ms(lp->write_timeout);
 
     wait_for_fd(socket, POLLOUT | POLLERR | POLLHUP, timeout);
@@ -391,18 +506,15 @@ ssize_t recvfrom(int socket, void *buffer, size_t length, int flags,
 
   rpchook_t snapshot{};
   rpchook_t *lp = &snapshot;
-  if (should_bypass_hook(socket, lp)) {
+  if (should_bypass_recv_flags(flags) || should_bypass_hook(socket, lp)) {
     return g_sys_recvfrom_func(socket, buffer, length, flags, address,
                                address_len);
   }
 
   int timeout = timeval_to_ms(lp->read_timeout);
-
-  wait_for_fd(socket, POLLIN | POLLERR | POLLHUP, timeout);
-
-  ssize_t ret =
-      g_sys_recvfrom_func(socket, buffer, length, flags, address, address_len);
-  return ret;
+  return recv_with_hook(socket, length, flags, timeout, [&](int recv_flags) {
+    return g_sys_recvfrom_func(socket, buffer, length, recv_flags, address, address_len);
+  });
 }
 
 ssize_t send(int socket, const void *buffer, size_t length, int flags) {
@@ -410,7 +522,7 @@ ssize_t send(int socket, const void *buffer, size_t length, int flags) {
 
   rpchook_t snapshot{};
   rpchook_t *lp = &snapshot;
-  if (should_bypass_hook(socket, lp)) {
+  if ((flags & MSG_DONTWAIT) != 0 || should_bypass_hook(socket, lp)) {
     return g_sys_send_func(socket, buffer, length, flags);
   }
   int timeout = timeval_to_ms(lp->write_timeout);
@@ -427,21 +539,14 @@ ssize_t recv(int socket, void *buffer, size_t length, int flags) {
 
   rpchook_t snapshot{};
   rpchook_t *lp = &snapshot;
-  if (should_bypass_hook(socket, lp)) {
+  if (should_bypass_recv_flags(flags) || should_bypass_hook(socket, lp)) {
     return g_sys_recv_func(socket, buffer, length, flags);
   }
+
   int timeout = timeval_to_ms(lp->read_timeout);
-
-  int pollret = wait_for_fd(socket, POLLIN | POLLERR | POLLHUP, timeout);
-
-  ssize_t readret = g_sys_recv_func(socket, buffer, length, flags);
-
-  if (readret < 0) {
-    co_log_err("CO_ERR: read fd %d ret %ld errno %d poll ret %d timeout %d",
-               socket, readret, errno, pollret, timeout);
-  }
-
-  return readret;
+  return recv_with_hook(socket, length, flags, timeout, [&](int recv_flags) {
+    return g_sys_recv_func(socket, buffer, length, recv_flags);
+  });
 }
 
 int poll(struct pollfd fds[], nfds_t nfds, int timeout) {
@@ -714,8 +819,15 @@ struct stCoSysEnvArr_t {
 };
 static stCoSysEnvArr_t *dup_co_sysenv_arr(stCoSysEnvArr_t *arr) {
   stCoSysEnvArr_t *lp = (stCoSysEnvArr_t *)calloc(sizeof(stCoSysEnvArr_t), 1);
+  if (!lp) {
+    return nullptr;
+  }
   if (arr->cnt) {
     lp->data = (stCoSysEnv_t *)calloc(sizeof(stCoSysEnv_t) * arr->cnt, 1);
+    if (!lp->data) {
+      free(lp);
+      return nullptr;
+    }
     lp->cnt = arr->cnt;
     memcpy(lp->data, arr->data, sizeof(stCoSysEnv_t) * arr->cnt);
   }
@@ -744,67 +856,123 @@ static int co_sysenv_comp(const void *a, const void *b) {
 }
 static stCoSysEnvArr_t g_co_sysenv = {0};
 
-static stCoSysEnv_t *find_coroutine_env(const char *name, bool create) {
-  if (!co_is_enable_sys_hook() || !g_co_sysenv.data) {
-    return nullptr;
+static inline bool is_null_ptr(const char *p) {
+  const char *volatile v = p;
+  return v == nullptr;
+}
+
+enum class CoroutineEnvLookup {
+  kNotManaged,
+  kUninitialized,
+  kFound,
+  kAllocFailed,
+};
+
+static CoroutineEnvLookup lookup_coroutine_env(const char *name, bool create,
+                                               stCoSysEnv_t **out) {
+  *out = nullptr;
+  if (!co_is_enable_sys_hook() || is_null_ptr(name) || !name[0] ||
+      !g_co_sysenv.data) {
+    return CoroutineEnvLookup::kNotManaged;
+  }
+  stCoSysEnv_t key = {(char *)name, 0};
+  const auto *entry = static_cast<const stCoSysEnv_t *>(bsearch(
+      &key, g_co_sysenv.data, g_co_sysenv.cnt, sizeof(key), co_sysenv_comp));
+  if (!entry) {
+    return CoroutineEnvLookup::kNotManaged;
   }
   Coroutine *self = co_self();
   if (!self) {
-    return nullptr;
+    return CoroutineEnvLookup::kNotManaged;
   }
-  if (create && !co::detail::CoroutineEnvs(*self)) {
-    co::detail::CoroutineEnvs(*self) = dup_co_sysenv_arr(&g_co_sysenv);
+  void *&envs = co::detail::CoroutineEnvs(*self);
+  if (!envs) {
+    if (!create) {
+      return CoroutineEnvLookup::kUninitialized;
+    }
+    envs = dup_co_sysenv_arr(&g_co_sysenv);
+    if (!envs) {
+      return CoroutineEnvLookup::kAllocFailed;
+    }
   }
-  if (!co::detail::CoroutineEnvs(*self)) {
-    return nullptr;
-  }
-  stCoSysEnvArr_t *arr = (stCoSysEnvArr_t *)(co::detail::CoroutineEnvs(*self));
-  stCoSysEnv_t key = {(char *)name, 0};
-  return (stCoSysEnv_t *)bsearch(&key, arr->data, arr->cnt, sizeof(key),
-                                 co_sysenv_comp);
+  stCoSysEnvArr_t *arr = (stCoSysEnvArr_t *)envs;
+  // Each coroutine's private copy preserves the global name order.
+  *out = &arr->data[entry - g_co_sysenv.data];
+  return CoroutineEnvLookup::kFound;
 }
 
 namespace co {
 void co_set_env_list(const char *name[], size_t cnt) {
-  if (g_co_sysenv.data) {
+  if (g_co_sysenv.data || !name || cnt == 0) {
     return;
   }
-  g_co_sysenv.data = (stCoSysEnv_t *)calloc(1, sizeof(stCoSysEnv_t) * cnt);
+  stCoSysEnv_t *data = (stCoSysEnv_t *)calloc(1, sizeof(stCoSysEnv_t) * cnt);
+  if (!data) {
+    return;
+  }
 
+  size_t valid_cnt = 0;
   for (size_t i = 0; i < cnt; i++) {
     if (name[i] && name[i][0]) {
-      g_co_sysenv.data[g_co_sysenv.cnt++].name = strdup(name[i]);
+      char *dup = strdup(name[i]);
+      if (!dup) {
+        for (size_t j = 0; j < valid_cnt; ++j) {
+          free(data[j].name);
+        }
+        free(data);
+        return;
+      }
+      data[valid_cnt++].name = dup;
     }
   }
-  if (g_co_sysenv.cnt > 1) {
-    qsort(g_co_sysenv.data, g_co_sysenv.cnt, sizeof(stCoSysEnv_t),
-          co_sysenv_comp);
-    stCoSysEnv_t *lp = g_co_sysenv.data;
-    stCoSysEnv_t *lq = g_co_sysenv.data + 1;
-    for (size_t i = 1; i < g_co_sysenv.cnt; i++) {
+  if (valid_cnt == 0) {
+    free(data);
+    return;
+  }
+  if (valid_cnt > 1) {
+    qsort(data, valid_cnt, sizeof(stCoSysEnv_t), co_sysenv_comp);
+    stCoSysEnv_t *lp = data;
+    stCoSysEnv_t *lq = data + 1;
+    for (size_t i = 1; i < valid_cnt; i++) {
       if (strcmp(lp->name, lq->name)) {
         ++lp;
         if (lq != lp) {
           *lp = *lq;
         }
+      } else {
+        free(lq->name);
       }
       ++lq;
     }
-    g_co_sysenv.cnt = lp - g_co_sysenv.data + 1;
+    valid_cnt = lp - data + 1;
   }
+  g_co_sysenv.data = data;
+  g_co_sysenv.cnt = valid_cnt;
 }
 } // namespace co
 
 int setenv(const char *n, const char *value, int overwrite) {
   HOOK_SYS_FUNC(setenv)
-  stCoSysEnv_t *e = find_coroutine_env(n, true);
-  if (e) {
+  stCoSysEnv_t *e = nullptr;
+  CoroutineEnvLookup lookup =
+      lookup_coroutine_env(n, !is_null_ptr(value), &e);
+  if (lookup == CoroutineEnvLookup::kAllocFailed) {
+    errno = ENOMEM;
+    return -1;
+  }
+  if (lookup != CoroutineEnvLookup::kNotManaged) {
+    if (is_null_ptr(value)) {
+      errno = EINVAL;
+      return -1;
+    }
     if (overwrite || !e->value) {
-      if (e->value)
-        free(e->value);
-      assert(value != nullptr);
-      e->value = strdup(value);
-      // e->value = value != nullptr ? strdup( value ) : nullptr;
+      char *dup = strdup(value);
+      if (!dup) {
+        errno = ENOMEM;
+        return -1;
+      }
+      free(e->value);
+      e->value = dup;
     }
     return 0;
   }
@@ -812,8 +980,12 @@ int setenv(const char *n, const char *value, int overwrite) {
 }
 int unsetenv(const char *n) {
   HOOK_SYS_FUNC(unsetenv)
-  stCoSysEnv_t *e = find_coroutine_env(n, true);
-  if (e) {
+  stCoSysEnv_t *e = nullptr;
+  CoroutineEnvLookup lookup = lookup_coroutine_env(n, false, &e);
+  if (lookup == CoroutineEnvLookup::kUninitialized) {
+    return 0;
+  }
+  if (lookup == CoroutineEnvLookup::kFound) {
     if (e->value) {
       free(e->value);
       e->value = 0;
@@ -824,8 +996,15 @@ int unsetenv(const char *n) {
 }
 char *getenv(const char *n) {
   HOOK_SYS_FUNC(getenv)
-  stCoSysEnv_t *e = find_coroutine_env(n, true);
-  if (e) {
+  if (is_null_ptr(n)) {
+    return nullptr;
+  }
+  stCoSysEnv_t *e = nullptr;
+  CoroutineEnvLookup lookup = lookup_coroutine_env(n, false, &e);
+  if (lookup == CoroutineEnvLookup::kUninitialized) {
+    return nullptr;
+  }
+  if (lookup == CoroutineEnvLookup::kFound) {
     return e->value;
   }
   return g_sys_getenv_func(n);

@@ -61,13 +61,10 @@ public:
     if (now_ms < start_time_ms) {
       return;
     }
-    int cnt = now_ms - start_time_ms + 1;
-    if (cnt > item_size) {
-      cnt = item_size;
-    }
-    if (cnt < 0) {
-      return;
-    }
+    unsigned long long diff = now_ms - start_time_ms;
+    int cnt = diff >= static_cast<unsigned long long>(item_size)
+                  ? item_size
+                  : static_cast<int>(diff) + 1;
     TimerList pending;
     for (int i = 0; i < cnt; i++) {
       int idx = (start_idx + i) % item_size;

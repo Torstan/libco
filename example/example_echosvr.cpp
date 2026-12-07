@@ -26,6 +26,7 @@ available.
 #include <stdint.h>
 #include <stdio.h>
 #include <stdlib.h>
+#include <string.h>
 #include <sys/time.h>
 
 #include <arpa/inet.h>
@@ -169,7 +170,7 @@ public:
       }
       if (!pending_fds.empty()) {
         std::lock_guard<std::mutex> lock(mutex_);
-        pending_fds_.swap(pending_fds);
+        pending_fds_.splice(pending_fds_.begin(), pending_fds);
         has_pending_fds_.store(true, std::memory_order_relaxed);
       }
     }
@@ -274,7 +275,7 @@ static int CreateTcpSocket(const unsigned short shPort /* = 0 */,
 }
 
 int main(int argc, char *argv[]) {
-  struct sigaction sa;
+  struct sigaction sa{};
   sa.sa_handler = SIG_IGN;
   sigaction(SIGPIPE, &sa, nullptr);
   if (argc < 5) {
@@ -291,9 +292,14 @@ int main(int argc, char *argv[]) {
   // bool deamonize = argc >= 6 && strcmp(argv[5], "-d") == 0;
 
   g_listen_fd = CreateTcpSocket(port, ip, true);
-  listen(g_listen_fd, 1024);
-  if (g_listen_fd == -1) {
+  if (g_listen_fd < 0) {
     printf("Port %d is in use\n", port);
+    return -1;
+  }
+  if (listen(g_listen_fd, 1024) < 0) {
+    printf("listen %d %s:%d failed: %s\n", g_listen_fd, ip, port,
+           strerror(errno));
+    close(g_listen_fd);
     return -1;
   }
   printf("listen %d %s:%d\n", g_listen_fd, ip, port);

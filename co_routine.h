@@ -23,6 +23,7 @@ available.
 #include <sys/socket.h>
 #include <functional>
 #include <memory>
+#include <stdexcept>
 
 namespace co {
 
@@ -121,7 +122,13 @@ inline Coroutine* co_create(std::function<void()>&& func) {
 }
 
 inline void co_resume(Coroutine *co) { co->Resume(); }
-inline void co_yield_ct() { Coroutine::Self()->Yield(); }
+inline void co_yield_ct() {
+  auto *c = Coroutine::Self();
+  if (!c) {
+    throw std::logic_error("cannot yield without a coroutine caller");
+  }
+  c->Yield();
+}
 inline void co_free(Coroutine *co) { co->Free(); }
 inline Coroutine *co_self() { return Coroutine::Self(); }
 inline ThreadEnv *co_get_curr_thread_env() { return ThreadEnv::Current(); }

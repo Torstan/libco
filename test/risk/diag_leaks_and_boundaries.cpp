@@ -288,6 +288,12 @@ int main(int argc, char **argv) {
   bool leak_only = argc == 2 && std::string(argv[1]) == "leak-only";
   bool asan_leak_only = argc == 2 && std::string(argv[1]) == "asan-leak-only";
   bool confirmed = false;
+  if (!leak_only && !asan_leak_only) {
+    // Run fork-based probes before any parent ThreadEnv init or thread creation.
+    confirmed = run_allocation_failure_probe() || confirmed;
+    confirmed = run_cond_cross_thread_probe() || confirmed;
+  }
+
   run_env_leak_probe();
   if (!asan_leak_only) {
     print_env_leak_result();
@@ -299,8 +305,6 @@ int main(int argc, char **argv) {
   }
 
   confirmed = run_hook_alloc_fd_leak_probe() || confirmed;
-  confirmed = run_allocation_failure_probe() || confirmed;
-  confirmed = run_cond_cross_thread_probe() || confirmed;
   run_schedule_thread_local_probe();
   return confirmed ? 1 : 0;
 }

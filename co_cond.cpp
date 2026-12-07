@@ -26,10 +26,10 @@ CoCond::~CoCond() {
   if (!impl_->waiters.empty()) std::terminate();
 }
 int CoCond::Signal() {
-  auto* waiter = impl_->waiters.head;
-  if (waiter) {
-    waiter->wait.Complete();
+  while (auto* waiter = impl_->waiters.head) {
+    bool signaled = waiter->wait.Complete();
     impl_->waiters.pop_head();
+    if (signaled) break;
   }
   return 0;
 }

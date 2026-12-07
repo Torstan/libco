@@ -231,7 +231,7 @@ int main(int argc, char *argv[]) {
   int cnt = atoi(argv[3]);
   int proccnt = atoi(argv[4]);
 
-  struct sigaction sa;
+  struct sigaction sa{};
   sa.sa_handler = SIG_IGN;
   sigaction(SIGPIPE, &sa, nullptr);
 

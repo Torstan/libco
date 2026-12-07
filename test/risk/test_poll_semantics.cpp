@@ -357,12 +357,14 @@ int main() {
   results.push_back(same_fd_two_waiters());
   results.push_back(same_fd_two_waiters(true));
   results.push_back(zero_timeout_child_check());
+  for (bool hooked : {false, true}) {
+    results.push_back(mixed_fd_poll_semantics(hooked));
+  }
+  results.push_back(registration_error());
   results.push_back(closed_fd_poll_semantics());
   for (bool hooked : {false, true}) {
     results.push_back(file_poll_semantics(false, hooked));
     results.push_back(file_poll_semantics(true, hooked));
-    results.push_back(mixed_fd_poll_semantics(hooked));
   }
-  results.push_back(registration_error());
   return risk::summarize(results);
 }

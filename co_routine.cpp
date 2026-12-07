@@ -141,6 +141,10 @@ Coroutine::~Coroutine() {
 void CoroutineDeleter::operator()(Coroutine *co) const { delete co; }
 
 Coroutine *Coroutine::Create(std::function<void()>&& func) {
+  if (!func) {
+    errno = EINVAL;
+    return nullptr;
+  }
   try {
     if (!ThreadEnv::Current() && !ThreadEnv::Init()) {
       if (errno == 0) {
@@ -320,13 +324,14 @@ void WaitRecord::Suspend() {
   suspended_ = true;
   coroutine_->Yield();
 }
-void WaitRecord::Complete() {
+bool WaitRecord::Complete() {
   if (owner_ != ThreadEnv::Current()) {
     throw std::logic_error("cross-thread completion is unsupported");
   }
-  if (completed_) return;
+  if (completed_) return false;
   completed_ = true;
   if (suspended_) owner_->impl_->ready_.add_tail(this);
+  return true;
 }
 int WaitTimer::Arm(unsigned long long deadline) {
   expire_time_ms = deadline;

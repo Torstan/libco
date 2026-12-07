@@ -13,6 +13,13 @@
 #include <sys/wait.h>
 #include <sys/resource.h>
 #include <unistd.h>
+#include <poll.h>
+#include <fcntl.h>
+#include <sys/socket.h>
+#include <sys/time.h>
+#include <arpa/inet.h>
+#include <netinet/in.h>
+#include <thread>
 
 // Observe actual Coroutine deletion, not destruction of the task capture.
 static void *watched = nullptr;
@@ -34,6 +41,7 @@ void operator delete(void *p) noexcept {
 void operator delete(void *p, std::size_t) noexcept { ::operator delete(p); }
 #endif
 static void require(bool ok) { if (!ok) std::exit(1); }
+static int stop_when_done(void *arg);
 static void ready_main() {
   require(co::ThreadEnv::Init());
   auto f = co::make_ready_future<int>(42);
@@ -98,6 +106,73 @@ static void moved_future() {
   require_invalid_future(f);
   p.set_value(42);
   require(moved.get() == 42);
+}
+static void future_get_exception_contract() {
+  require(co::ThreadEnv::Init());
+  // 1. Value-holding ready future rejects get_exception() without consuming value.
+  {
+    auto f = co::make_ready_future<int>(42);
+    bool caught = false;
+    try { (void)f.get_exception(); } catch (const std::logic_error&) { caught = true; }
+    require(caught);
+    require(f.get() == 42);
+  }
+  // 2. Pending future on main throws logic_error without detaching Promise.
+  {
+    co::Promise<int> p;
+    auto f = p.get_future();
+    bool caught = false;
+    try { (void)f.get_exception(); } catch (const std::logic_error&) { caught = true; }
+    require(caught);
+    p.set_exception(std::runtime_error("boom"));
+    auto ex = f.get_exception();
+    require(bool(ex));
+    bool rethrown = false;
+    try { std::rethrow_exception(ex); } catch (const std::runtime_error& e) {
+      rethrown = std::strcmp(e.what(), "boom") == 0;
+    }
+    require(rethrown);
+  }
+  // 3. Pending future in coroutine suspends and returns exception when Promise fails.
+  {
+    co::Promise<int> p;
+    auto f = p.get_future();
+    bool done = false;
+    bool rethrown = false;
+    auto *c = co::co_create([&] {
+      auto ex = f.get_exception();
+      try { std::rethrow_exception(ex); } catch (const std::runtime_error& e) {
+        rethrown = std::strcmp(e.what(), "async_err") == 0;
+      }
+      done = true;
+    });
+    co::co_resume(c);
+    require(!done);
+    p.set_exception(std::runtime_error("async_err"));
+    co::co_eventloop(stop_when_done, &done);
+    require(done && rethrown);
+    co::co_free(c);
+  }
+  // 4. Pending future in coroutine suspends, throws logic_error if Promise sets value,
+  //    and leaves value intact for get().
+  {
+    co::Promise<int> p;
+    auto f = p.get_future();
+    bool done = false;
+    bool caught = false;
+    auto *c = co::co_create([&] {
+      try { (void)f.get_exception(); } catch (const std::logic_error&) { caught = true; }
+      require(caught);
+      require(f.get() == 77);
+      done = true;
+    });
+    co::co_resume(c);
+    require(!done);
+    p.set_value(77);
+    co::co_eventloop(stop_when_done, &done);
+    require(done && caught);
+    co::co_free(c);
+  }
 }
 static void backend_instances() {
   int fds[2]; require(pipe(fds) == 0);
@@ -195,6 +270,608 @@ static void condition_completion() {
   co::co_eventloop(stop_when_done, &done);
   require(resumed == 2);
   co::co_free(timer);
+}
+static void run_one_event_batch() {
+  co::co_eventloop([](void*) { return -1; }, nullptr);
+}
+
+template <typename Operation, typename Trigger>
+static void run_suspended(Operation operation, Trigger after_suspend) {
+  bool done = false;
+  auto *c = co::co_create([&] {
+    operation();
+    done = true;
+  });
+  co::co_resume(c);
+  require(!done);
+  after_suspend();
+  co::co_eventloop(stop_when_done, &done);
+  require(done);
+  co::co_free(c);
+}
+
+template <typename Operation>
+static void run_hooked_without_yield(Operation operation) {
+  bool done = false;
+  auto *c = co::co_create([&] {
+    co::co_enable_hook_sys();
+    operation();
+    done = true;
+  });
+  co::co_resume(c);
+  require(done);
+  co::co_free(c);
+}
+
+static void cond_signal_skips_expired_head() {
+  int p[2];
+  require(pipe(p) == 0);
+  co::CoCond cond;
+  bool expired = false, signaled = false;
+  auto *first = co::co_create([&] {
+    require(cond.Timedwait(10) == 0);
+    expired = true;
+  });
+  auto *second = co::co_create([&] {
+    require(cond.Timedwait(0) == 0);
+    signaled = true;
+  });
+  auto *sender = co::co_create([&] {
+    pollfd pf{p[0], POLLIN, 0};
+    require(co::co_poll(&pf, 1, -1) == 1);
+    cond.Signal();
+  });
+  co::co_resume(first);
+  co::co_resume(second);
+  co::co_resume(sender);
+  require(write(p[1], "x", 1) == 1);
+  usleep(30 * 1000);  // Deliver the pipe event and the expired timer in the same batch.
+  co::co_eventloop(stop_when_done, &signaled);
+  require(expired && signaled);
+  co::co_free(first);
+  co::co_free(second);
+  co::co_free(sender);
+  close(p[0]);
+  close(p[1]);
+}
+
+static void make_hooked_connected_pair(int &cfd, int &sfd) {
+  cfd = socket(AF_UNIX, SOCK_STREAM, 0);
+  require(cfd >= 0);
+  int sv[2];
+  require(socketpair(AF_UNIX, SOCK_STREAM, 0, sv) == 0);
+  require(dup2(sv[0], cfd) == cfd);
+  close(sv[0]);
+  int fl = fcntl(cfd, F_GETFL, 0);
+  require(fl >= 0 && fcntl(cfd, F_SETFL, fl) == 0);
+  sfd = sv[1];
+}
+
+static bool would_block(ssize_t result) {
+  return result == -1 && (errno == EAGAIN || errno == EWOULDBLOCK);
+}
+
+// Fill a kernel-nonblocking descriptor outside the coroutine under test.
+static void fill_write_buffer(int fd) {
+  ssize_t n;
+  do {
+    n = write(fd, "x", 1);
+  } while (n == 1);
+  require(would_block(n));
+}
+
+static void hook_msg_dontwait_and_write_errors() {
+  run_hooked_without_yield([] {
+    int fd = socket(AF_UNIX, SOCK_DGRAM, 0);
+    require(fd >= 0);
+    char ch;
+    require(would_block(recv(fd, &ch, 1, MSG_DONTWAIT)));
+    require(would_block(recvfrom(fd, &ch, 1, MSG_DONTWAIT, nullptr, nullptr)));
+    close(fd);
+
+    fd = socket(AF_UNIX, SOCK_STREAM, 0);
+    require(fd >= 0);
+    require(send(fd, "x", 1, 0) == -1 && errno == ENOTCONN);
+    require(write(fd, "x", 1) == -1 && errno == ENOTCONN);
+    close(fd);
+  });
+
+  int fd, peer;
+  run_hooked_without_yield([&] { make_hooked_connected_pair(fd, peer); });
+  fill_write_buffer(fd);
+  run_hooked_without_yield([&] {
+    require(would_block(send(fd, "x", 1, MSG_DONTWAIT)));
+    require(would_block(sendto(fd, "x", 1, MSG_DONTWAIT, nullptr, 0)));
+  });
+  close(fd);
+  close(peer);
+}
+static void hook_setenv_null_and_env_list() {
+  const char *other = "LIBCO_TEST_ENV_Z";
+  const char *names[] = {other, "LIBCO_TEST_ENV", other};
+  co::co_set_env_list(names, 0);
+  co::co_set_env_list(names, 3);
+  require(setenv(other, "process", 1) == 0);
+  bool done = false;
+  auto *c = co::co_create([&] {
+    co::co_enable_hook_sys();
+    const char *volatile null_str = nullptr;
+    errno = 0;
+    require(setenv(null_str, "v", 1) == -1 && errno == EINVAL);
+    errno = 0;
+    require(unsetenv(null_str) == -1 && errno == EINVAL);
+    require(getenv(null_str) == nullptr);
+    require(getenv(other) == nullptr);
+    require(unsetenv(other) == 0);
+    require(setenv("LIBCO_TEST_ENV", "orig", 1) == 0);
+    require(setenv(other, "local", 1) == 0);
+    const char *got = getenv("LIBCO_TEST_ENV");
+    require(got && std::strcmp(got, "orig") == 0);
+    got = getenv(other);
+    require(got && std::strcmp(got, "local") == 0);
+    errno = 0;
+    require(setenv("LIBCO_TEST_ENV", null_str, 1) == -1 && errno == EINVAL);
+    got = getenv("LIBCO_TEST_ENV");
+    require(got && std::strcmp(got, "orig") == 0);
+    done = true;
+  });
+  co::co_resume(c);
+  require(done);
+  co::co_free(c);
+  const char *got = getenv(other);
+  require(got && std::strcmp(got, "process") == 0);
+}
+static void create_empty_and_yield_uninit() {
+  {
+    errno = 0;
+    auto *c = co::co_create({});
+    require(c == nullptr && errno == EINVAL);
+    bool ran = false;
+    auto *ok = co::co_create([&] { ran = true; });
+    require(ok != nullptr);
+    co::co_resume(ok);
+    require(ran);
+    co::co_free(ok);
+  }
+  {
+    bool caught = false;
+    std::thread([&] {
+      try {
+        co::co_yield_ct();
+      } catch (const std::logic_error&) {
+        caught = true;
+      }
+    }).join();
+    require(caught);
+  }
+}
+using AcceptFunction = int (*)(int, sockaddr*, socklen_t*);
+
+static void make_tcp_pair(int &client, int &server, AcceptFunction accept_connection = ::accept,
+                          bool nonblocking_listener = false) {
+  int listener = socket(AF_INET, SOCK_STREAM, 0);
+  require(listener >= 0);
+  if (nonblocking_listener) {
+    require(fcntl(listener, F_SETFL, O_NONBLOCK) == 0);
+  }
+  sockaddr_in addr{};
+  addr.sin_family = AF_INET;
+  addr.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
+  socklen_t len = sizeof(addr);
+  require(bind(listener, reinterpret_cast<sockaddr*>(&addr), len) == 0);
+  require(listen(listener, 1) == 0);
+  require(getsockname(listener, reinterpret_cast<sockaddr*>(&addr), &len) == 0);
+  client = socket(AF_INET, SOCK_STREAM, 0);
+  require(client >= 0);
+  require(connect(client, reinterpret_cast<sockaddr*>(&addr), len) == 0);
+  server = accept_connection(listener, nullptr, nullptr);
+  require(server >= 0);
+  close(listener);
+}
+
+static short native_poll_events(int fd, short events) {
+  pollfd p{fd, events, 0};
+  int n = ::poll(&p, 1, 0);
+  require(n == (p.revents != 0));
+  return p.revents;
+}
+
+template <typename Trigger>
+static short poll_after(int fd, short events, int timeout_ms, Trigger trigger) {
+  pollfd p{fd, events, 0};
+  run_suspended([&] {
+    int n = co::co_poll(&p, 1, timeout_ms);
+    require(n == (p.revents != 0));
+  }, trigger);
+  return p.revents;
+}
+
+static void poll_kqueue_events_and_hup() {
+  {
+    int p[2];
+    require(pipe(p) == 0);
+    short seen = poll_after(p[0], POLLIN | POLLRDNORM, -1, [&] {
+      require(write(p[1], "x", 1) == 1);
+    });
+    require((seen & POLLIN) != 0 && seen == native_poll_events(p[0], POLLIN | POLLRDNORM));
+    close(p[0]);
+    close(p[1]);
+  }
+
+  for (short events : {short(POLLIN), short(POLLHUP | POLLERR), short(POLLERR)}) {
+    int sv[2];
+    require(socketpair(AF_UNIX, SOCK_STREAM, 0, sv) == 0);
+    // A clean close need not wake a waiter asking only for POLLERR.
+    short seen = poll_after(sv[0], events, events == POLLERR ? 50 : -1, [&] { close(sv[1]); });
+    if (events == POLLIN) {
+      require((seen & (POLLHUP | POLLERR)) != 0);
+    } else if (events == (POLLHUP | POLLERR)) {
+      require((seen & POLLHUP) != 0 && (seen & (POLLIN | POLLOUT)) == 0);
+    } else {
+      require(seen == native_poll_events(sv[0], events));
+    }
+    close(sv[0]);
+  }
+
+  {
+    int p[2];
+    require(pipe(p) == 0);
+    require(fcntl(p[1], F_SETFL, O_NONBLOCK) == 0);
+    fill_write_buffer(p[1]);
+    short seen = poll_after(p[1], POLLOUT, -1, [&] { close(p[0]); });
+    require(seen != 0 && seen == native_poll_events(p[1], POLLOUT));
+    close(p[1]);
+  }
+
+  for (short events : {short(POLLIN), short(POLLHUP | POLLERR)}) {
+    int client, peer;
+    make_tcp_pair(client, peer);
+    short seen = poll_after(client, events, 300, [&] {
+      linger reset{1, 0};
+      require(setsockopt(peer, SOL_SOCKET, SO_LINGER, &reset, sizeof(reset)) == 0);
+      close(peer);
+    });
+    require(seen == native_poll_events(client, events));
+    close(client);
+  }
+
+  for (short events : {short(POLLIN), short(POLLHUP)}) {
+    int client, peer;
+    make_tcp_pair(client, peer);
+    short seen = poll_after(client, events, 100, [&] { require(shutdown(peer, SHUT_WR) == 0); });
+    require(seen == native_poll_events(client, events));
+    require(send(client, "ok", 2, MSG_DONTWAIT) == 2);
+    close(client);
+    close(peer);
+  }
+
+  for (short events : {short(POLLOUT | POLLHUP), short(POLLOUT | POLLERR | POLLHUP)}) {
+    int sv[2];
+    require(socketpair(AF_UNIX, SOCK_STREAM, 0, sv) == 0);
+    require(fcntl(sv[0], F_SETFL, O_NONBLOCK) == 0);
+    fill_write_buffer(sv[0]);
+    require(native_poll_events(sv[0], events) == 0);
+    pollfd p{sv[0], events, 0};
+    bool half_closed = false;
+#if defined(__APPLE__)
+    const int timeout_ms = -1;  // kqueue reports HUP on the peer's write half-close.
+#else
+    const int timeout_ms = 100;
+#endif
+    run_suspended([&] {
+      int n = co::co_poll(&p, 1, timeout_ms);
+      require(half_closed && n == (p.revents != 0));
+    }, [&] {
+      require(write(sv[1], "x", 1) == 1);
+      run_one_event_batch();  // Ordinary input must leave the waiter suspended.
+      require(shutdown(sv[1], SHUT_WR) == 0);
+      half_closed = true;
+    });
+    require(p.revents == native_poll_events(sv[0], events));
+#if defined(__APPLE__)
+    require((p.revents & POLLHUP) != 0);
+#endif
+    close(sv[0]);
+    close(sv[1]);
+  }
+}
+
+static void set_read_timeout(int fd, timeval timeout) {
+  require(setsockopt(fd, SOL_SOCKET, SO_RCVTIMEO, &timeout, sizeof(timeout)) == 0);
+}
+static void hook_timeval_timeouts() {
+  // A zero timeout disables the deadline. The large timeout overflows a 32-bit ms count.
+  for (timeval timeout : {timeval{0, 0}, timeval{4294967, 296000}}) {
+    int fd, peer;
+    run_suspended([&] {
+      co::co_enable_hook_sys();
+      make_hooked_connected_pair(fd, peer);
+      set_read_timeout(fd, timeout);
+      char ch;
+      require(recv(fd, &ch, 1, 0) == 1 && ch == 'x');
+    }, [&] {
+      usleep(50 * 1000);
+      run_one_event_batch();
+      require(write(peer, "x", 1) == 1);
+    });
+    close(fd);
+    close(peer);
+  }
+
+  // A positive sub-millisecond timeout rounds up and expires after suspension.
+  run_suspended([] {
+    co::co_enable_hook_sys();
+    int fd = socket(AF_UNIX, SOCK_DGRAM, 0);
+    require(fd >= 0);
+    set_read_timeout(fd, {0, 500});
+    char ch;
+    require(would_block(recv(fd, &ch, 1, 0)));
+    close(fd);
+  }, [] {});
+}
+
+static void hook_zero_length_reads() {
+  run_hooked_without_yield([] {
+    int fd, peer;
+    make_hooked_connected_pair(fd, peer);
+    set_read_timeout(fd, {0, 0});
+    char ch;
+    require(read(fd, &ch, 0) == 0);
+    close(fd);
+    close(peer);
+  });
+
+  for (bool use_recvfrom : {false, true}) {
+    auto receive_zero = [use_recvfrom](int fd) {
+      char ch;
+      return use_recvfrom ? recvfrom(fd, &ch, 0, 0, nullptr, nullptr) : recv(fd, &ch, 0, 0);
+    };
+    int sv[2];
+    require(socketpair(AF_UNIX, SOCK_STREAM, 0, sv) == 0);
+    timeval timeout{0, 50 * 1000};
+    set_read_timeout(sv[0], timeout);
+    ssize_t native = receive_zero(sv[0]);
+    require(native == 0 || would_block(native));
+    close(sv[0]);
+    close(sv[1]);
+
+    int fd, peer;
+    run_hooked_without_yield([&] {
+      make_hooked_connected_pair(fd, peer);
+      set_read_timeout(fd, {0, 0});
+    });
+    if (native == 0) {
+      run_hooked_without_yield([&] { require(receive_zero(fd) == 0); });
+    } else {
+      run_suspended([&] {
+        co::co_enable_hook_sys();
+        set_read_timeout(fd, timeout);
+        require(would_block(receive_zero(fd)));
+      }, [] {});
+      run_suspended([&] {
+        co::co_enable_hook_sys();
+        set_read_timeout(fd, {0, 0});
+        require(receive_zero(fd) == 0);
+      }, [&] { require(write(peer, "x", 1) == 1); });
+    }
+    close(fd);
+    close(peer);
+  }
+}
+
+static void check_competing_readers(int fd, int peer, bool second_uses_recv) {
+  int completed = 0;
+  auto receive = [&](bool use_recv) {
+    co::co_enable_hook_sys();
+    char ch;
+    ssize_t n = use_recv ? recv(fd, &ch, 1, 0) : read(fd, &ch, 1);
+    require(n == 1 && ch == (completed == 0 ? 'A' : 'B'));
+    if (++completed == 1) {
+      // The other reader must yield so this timer can deliver the second byte.
+      require(co::co_poll(nullptr, 0, 20) == 0);
+      require(write(peer, "B", 1) == 1);
+    }
+  };
+  auto *first = co::co_create([&] { receive(false); });
+  auto *second = co::co_create([&] { receive(second_uses_recv); });
+  co::co_resume(first);
+  co::co_resume(second);
+  require(completed == 0);
+
+  require(write(peer, "A", 1) == 1);
+  co::co_eventloop([](void *arg) {
+    return *static_cast<int*>(arg) == 2 ? -1 : 0;
+  }, &completed);
+  require(completed == 2);
+  co::co_free(first);
+  co::co_free(second);
+}
+
+static void hook_multi_reader_retry() {
+  for (timeval timeout : {timeval{0, 0}, timeval{0, 300 * 1000}}) {
+    int fd, peer;
+    run_hooked_without_yield([&] {
+      make_hooked_connected_pair(fd, peer);
+      set_read_timeout(fd, timeout);
+    });
+    check_competing_readers(fd, peer, true);
+    close(fd);
+    close(peer);
+  }
+}
+
+static void hook_co_accept_nonblocking_first_read() {
+  auto check_timeout = [](bool use_recv, bool nonblocking_listener) {
+    int peer, fd;
+    make_tcp_pair(peer, fd, co::co_accept, nonblocking_listener);
+    const auto start = co::GetTickMS();
+    run_suspended([&] {
+      co::co_enable_hook_sys();
+      set_read_timeout(fd, {0, 120 * 1000});
+      char ch;
+      require(would_block(use_recv ? recv(fd, &ch, 1, 0) : read(fd, &ch, 1)));
+    }, [] {});
+    require(co::GetTickMS() - start < 200);
+    close(fd);
+    close(peer);
+  };
+  check_timeout(false, false);
+  check_timeout(true, false);
+#if defined(__linux__)
+  check_timeout(false, true);
+#endif
+
+  int peer, fd;
+  make_tcp_pair(peer, fd, co::co_accept);
+  run_suspended([&] {
+    co::co_enable_hook_sys();
+    char ch;
+    require(read(fd, &ch, 1) == 1 && ch == 'Z');
+  }, [&] { require(write(peer, "Z", 1) == 1); });
+  close(fd);
+  close(peer);
+}
+
+static void hook_co_accept_concurrent_read_no_block() {
+  int peer, fd;
+  make_tcp_pair(peer, fd, co::co_accept);
+  run_hooked_without_yield([&] { set_read_timeout(fd, {0, 0}); });
+  check_competing_readers(fd, peer, false);
+  close(fd);
+  close(peer);
+}
+
+static int bind_loopback_udp(sockaddr_in &addr) {
+  int fd = socket(AF_INET, SOCK_DGRAM, 0);
+  require(fd >= 0);
+  addr.sin_family = AF_INET;
+  addr.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
+  socklen_t len = sizeof(addr);
+  require(bind(fd, reinterpret_cast<sockaddr*>(&addr), len) == 0);
+  require(getsockname(fd, reinterpret_cast<sockaddr*>(&addr), &len) == 0);
+  return fd;
+}
+
+static void hook_datagram_read_boundaries() {
+  int fd;
+  sockaddr_in addr{};
+  run_suspended([&] {
+    co::co_enable_hook_sys();
+    fd = bind_loopback_udp(addr);
+    char buf[8];
+    require(read(fd, buf, sizeof(buf)) == 2 && std::memcmp(buf, "AB", 2) == 0);
+    require(read(fd, buf, sizeof(buf)) == 2 && std::memcmp(buf, "CD", 2) == 0);
+  }, [&] {
+    for (const char *data : {"AB", "CD"}) {
+      require(sendto(fd, data, 2, 0, reinterpret_cast<sockaddr*>(&addr), sizeof(addr)) == 2);
+    }
+  });
+  close(fd);
+}
+
+#ifdef MSG_ERRQUEUE
+static void hook_recv_msg_errqueue() {
+  int fd;
+  sockaddr_in addr{};
+  char buf[8];
+  run_hooked_without_yield([&] {
+    fd = bind_loopback_udp(addr);
+    set_read_timeout(fd, {0, 150 * 1000});
+    require(would_block(recv(fd, buf, sizeof(buf), MSG_ERRQUEUE)));
+  });
+
+  require(sendto(fd, "hello", 5, 0, reinterpret_cast<sockaddr*>(&addr), sizeof(addr)) == 5);
+  pollfd normal{fd, POLLIN, 0};
+  require(::poll(&normal, 1, 1000) == 1 && (normal.revents & POLLIN) != 0);
+  run_hooked_without_yield([&] {
+    set_read_timeout(fd, {0, 0});
+    require(would_block(recv(fd, buf, sizeof(buf), MSG_ERRQUEUE)));
+    require(would_block(recvfrom(fd, buf, sizeof(buf), MSG_ERRQUEUE, nullptr, nullptr)));
+    require(recv(fd, buf, sizeof(buf), 0) == 5 && std::memcmp(buf, "hello", 5) == 0);
+  });
+  close(fd);
+}
+#endif
+static void hook_rejects_waitall() {
+  run_hooked_without_yield([] {
+    int fd, peer;
+    make_hooked_connected_pair(fd, peer);
+    require(write(peer, "A", 1) == 1);
+    char ch;
+    require(recv(fd, &ch, 1, MSG_WAITALL) == -1 && errno == EOPNOTSUPP);
+    require(recvfrom(fd, &ch, 1, MSG_PEEK | MSG_WAITALL, nullptr, nullptr) == -1 &&
+            errno == EOPNOTSUPP);
+    require(recv(fd, &ch, 1, MSG_PEEK) == 1 && ch == 'A');
+    require(recv(fd, &ch, 1, MSG_WAITALL | MSG_DONTWAIT) == 1 && ch == 'A');
+    close(fd);
+    close(peer);
+
+    fd = socket(AF_INET, SOCK_DGRAM, 0);
+    require(fd >= 0);
+    require(recvfrom(fd, &ch, 0, MSG_WAITALL, nullptr, nullptr) == -1 && errno == EOPNOTSUPP);
+    close(fd);
+  });
+}
+
+static void hook_rejects_msg_oob() {
+  int peer, fd;
+  make_tcp_pair(peer, fd, co::co_accept);
+  require(send(peer, "!", 1, MSG_OOB) == 1);
+  require(write(peer, "x", 1) == 1);
+  // The following ordinary byte confirms that the urgent byte has arrived.
+  pollfd readable{fd, POLLIN, 0};
+  require(poll(&readable, 1, 1000) == 1 && (readable.revents & POLLIN));
+  run_hooked_without_yield([&] {
+    char ch;
+    require(recv(fd, &ch, 1, MSG_OOB) == -1 && errno == EOPNOTSUPP);
+    require(recvfrom(fd, &ch, 1, MSG_OOB, nullptr, nullptr) == -1 && errno == EOPNOTSUPP);
+    require(recv(fd, &ch, 1, MSG_OOB | MSG_DONTWAIT) == 1 && ch == '!');
+  });
+  close(fd);
+  close(peer);
+}
+
+static void poll_rejects_priority_wait() {
+  int p[2];
+  require(pipe(p) == 0);
+  pollfd fds[] = {{p[1], POLLOUT, 0}, {p[0], POLLPRI, 0}};
+  run_hooked_without_yield([&] {
+    require(co::co_poll(&fds[1], 1, -1) == -1 && errno == EOPNOTSUPP);
+  });
+  require(write(p[1], "x", 1) == 1);
+  fds[1].events |= POLLIN;
+  const short native = native_poll_events(p[0], fds[1].events);
+  run_hooked_without_yield([&] {
+    require(poll(fds, 2, 100) == -1 && errno == EOPNOTSUPP);
+    require(co::co_poll(&fds[1], 1, 0) == 1 && fds[1].revents == native);
+    require(poll(&fds[1], 1, 0) == 1 && fds[1].revents == native);
+    fds[1].fd = -1;
+    require(co::co_poll(fds, 2, 100) == 1 && fds[1].revents == 0);
+  });
+  close(p[0]);
+  close(p[1]);
+}
+
+static void hook_rejects_stream_rcvlowat() {
+  int peer, fd;
+  make_tcp_pair(peer, fd, co::co_accept);
+  require(write(peer, "A", 1) == 1);
+  char buf[4];
+  require(recv(fd, buf, 1, MSG_PEEK) == 1 && buf[0] == 'A');
+  int lowat = sizeof(buf);
+  require(setsockopt(fd, SOL_SOCKET, SO_RCVLOWAT, &lowat, sizeof(lowat)) == 0);
+
+  run_hooked_without_yield([&] {
+    require(read(fd, buf, 1) == -1 && errno == EOPNOTSUPP);
+    require(recv(fd, buf, sizeof(buf), 0) == -1 && errno == EOPNOTSUPP);
+    require(recvfrom(fd, buf, 1, 0, nullptr, nullptr) == -1 && errno == EOPNOTSUPP);
+    require(read(fd, buf, 0) == 0);
+    require(recv(fd, buf, 0, 0) == 0);
+    require(recvfrom(fd, buf, 0, 0, nullptr, nullptr) == 0);
+    require(recv(fd, buf, 1, MSG_DONTWAIT) == 1 && buf[0] == 'A');
+  });
+  close(fd);
+  close(peer);
 }
 static void future_single_waiter() {
   co::Promise<int> p;
@@ -328,6 +1005,18 @@ static void timer_cancel_and_rearm() {
   require(expired.pop_head() == &item);
   require(expired.empty());
 }
+static void timer_large_time_jump() {
+  co::Timeout timers;
+  co::TimerList expired;
+  const auto now = co::GetTickMS();
+  timers.TakeAll(now, &expired);
+  co::TimerItem item;
+  item.expire_time_ms = now + 100;
+  require(timers.AddItem(&item, now) == 0);
+  timers.TakeAll(now + (1ULL << 31), &expired);
+  require(expired.pop_head() == &item);
+  require(expired.empty());
+}
 int main(int argc, char **argv) {
   setvbuf(stdout, nullptr, _IONBF, 0);
   rlimit lim{0,0}; setrlimit(RLIMIT_CORE, &lim);
@@ -335,12 +1024,31 @@ int main(int argc, char **argv) {
     {"timer", "timer returns only expired items without allocating", timer_expired_only},
     {"timer", "timer survives multiple rotations and expires once", timer_multiple_rotations},
     {"timer", "reinserted timer can be canceled twice and rearmed", timer_cancel_and_rearm},
+    {"timer", "timer survives time jump past INT_MAX ms", timer_large_time_jump},
     {"deadline", "elapsed wait deadline completes without an error", expired_wait_deadline},
     {"oom", "task completion does not allocate", allocation_free_completion},
     {"reentrant", "suspending task destructor keeps its stack alive", suspended_task_destruction},
     {"reentrant", "task destructor may drive scheduling without freeing active stack", reentrant_task_destruction},
     {"exclusive", "ready result reserved for existing waiter", future_single_waiter},
     {"condition", "signal/broadcast cancels timers and resumes once", condition_completion},
+    {"cond", "signal skips head waiter expired in same tick", cond_signal_skips_expired_head},
+    {"hook", "MSG_DONTWAIT and write hard errors do not suspend", hook_msg_dontwait_and_write_errors},
+    {"hook", "SO_RCVTIMEO zero, sub-ms, and large values preserve wait semantics", hook_timeval_timeouts},
+    {"hook", "zero-length read/recv/recvfrom preserve native blocking semantics", hook_zero_length_reads},
+    {"hook", "multi-reader contention retries instead of failing with EAGAIN", hook_multi_reader_retry},
+    {"hook", "co_accept from hook-disabled thread does not block on first read", hook_co_accept_nonblocking_first_read},
+    {"hook", "co_accept from hook-disabled thread does not block event loop on concurrent read", hook_co_accept_concurrent_read_no_block},
+    {"hook", "read preserves UDP datagram boundaries", hook_datagram_read_boundaries},
+    {"hook", "coroutine-managed recv/recvfrom reject MSG_WAITALL before reading", hook_rejects_waitall},
+    {"hook", "managed recv/recvfrom reject MSG_OOB without consuming urgent data", hook_rejects_msg_oob},
+#ifdef MSG_ERRQUEUE
+    {"hook", "recv/recvfrom(MSG_ERRQUEUE) preserves non-blocking error queue semantics", hook_recv_msg_errqueue},
+#endif
+    {"hook", "coroutine-managed stream reads reject SO_RCVLOWAT above one", hook_rejects_stream_rcvlowat},
+    {"hook", "setenv/unsetenv/getenv handle null inputs and empty co_set_env_list", hook_setenv_null_and_env_list},
+    {"create", "empty co_create returns EINVAL and uninitialized co_yield_ct throws", create_empty_and_yield_uninit},
+    {"poll", "kqueue/epoll reports POLLRDNORM, POLLHUP, and HUP/ERR-only waits", poll_kqueue_events_and_hup},
+    {"poll", "co_poll and hooked poll reject priority waits even with ordinary readiness", poll_rejects_priority_wait},
     { "wait", "Future completed through event loop after Promise move", pending_future_eventloop},
     {"wait", "abandoned Promise wakes existing waiter", abandoned_waiting_future},
     {"future", "ready Future on main", ready_main},
@@ -349,6 +1057,7 @@ int main(int argc, char **argv) {
     {"future", "consumed ready Future rejects access without yielding", consumed_ready_future},
     {"future", "consumed Promise Future rejects access without yielding", consumed_promise_future},
     {"future", "moved-from Future rejects access without yielding", moved_future},
+    {"future", "get_exception checks state, waits when pending, and preserves value", future_get_exception_contract},
     {"backend", "backend registration isolation and destruction", backend_instances},
     { "lifecycle", "suspended Reset/Free rejected without damage", suspended_lifetime},
     {"lifecycle", "running Reset rejected", running_lifetime},

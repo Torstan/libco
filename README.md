@@ -110,6 +110,18 @@ it demonstrates, and a minimal command.
 
 ## Compatibility Notes
 
+Coroutine-managed `recv` and `recvfrom` reject `MSG_OOB` and `MSG_WAITALL`,
+including `MSG_PEEK | MSG_WAITALL`. On stream sockets, coroutine-managed
+`read`, `recv`, and `recvfrom` also reject ordinary, nonzero-length reads when
+the socket's current `SO_RCVLOWAT` is greater than one. These calls return
+`-1` with `errno = EOPNOTSUPP` before waiting or consuming data.
+Calls that bypass coroutine handling, including `MSG_DONTWAIT` and
+user-configured `O_NONBLOCK`, use native socket semantics.
+
+With a nonzero timeout, `co_poll` and hooked `poll` return `-1` with
+`errno = EOPNOTSUPP` if any nonnegative fd requests `POLLPRI`, even when
+another requested event is ready. Zero-timeout calls use native readiness.
+
 The legacy `co_*` functions remain supported. New code can use the C++ class
 interfaces directly where they are clearer, but existing code does not need to
 change include paths or public API names.

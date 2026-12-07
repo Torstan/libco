@@ -118,6 +118,10 @@ ThreadEnv -> RoutineContext / EpollCtx / Timeout
 - See [runtime-architecture.md](docs/runtime-architecture.md) for the detailed
   design and evidence index. The startup contract in this file also applies to
   architecture examples and tests.
+- The [coroutine-managed receive limits](DECISIONS.md#coroutine-managed-receive-limits)
+  explain the hook's handling of `MSG_WAITALL` and raised receive low-water marks.
+  The [priority I/O limits](DECISIONS.md#coroutine-managed-priority-io) cover
+  `MSG_OOB` receives and `POLLPRI` waits.
 - Boundary/lifetime coverage: `test/test_runtime_boundaries.cpp`; backend failure
   paths: `test/test_io_backend.cpp`; connection results: `test/test_connect.cpp`;
   public APIs and async: `test/test_public_api.cpp`, `test/test_co_async.cpp`;

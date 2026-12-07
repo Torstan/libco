@@ -121,10 +121,12 @@ static void *poll_routine(void *arg) {
     int ret = poll(pf, iWaitCnt, 1000);
     printf("co %p poll wait %ld ret %d\n", co_self(), iWaitCnt, ret);
     for (int i = 0; i < (int)iWaitCnt; i++) {
-      printf("co %p fire fd %d revents 0x%X POLLOUT 0x%X POLLERR 0x%X POLLHUP "
-             "0x%X\n",
-             co_self(), pf[i].fd, pf[i].revents, POLLOUT, POLLERR, POLLHUP);
-      setRaiseFds.insert(pf[i].fd);
+      if (pf[i].revents != 0) {
+        printf("co %p fire fd %d revents 0x%X POLLOUT 0x%X POLLERR 0x%X POLLHUP "
+               "0x%X\n",
+               co_self(), pf[i].fd, pf[i].revents, POLLOUT, POLLERR, POLLHUP);
+        setRaiseFds.insert(pf[i].fd);
+      }
     }
     if (setRaiseFds.size() == v.size()) {
       break;
@@ -147,11 +149,16 @@ static void *poll_routine(void *arg) {
     v[i].fd = -1;
   }
 
+  free(pf);
   printf("co %p task cnt %ld fire %ld\n", co_self(), v.size(),
          setRaiseFds.size());
   return 0;
 }
 int main(int argc, char *argv[]) {
+  if (argc < 3 || (argc % 2) != 1) {
+    printf("Usage: %s [IP PORT]...\n", argv[0]);
+    return -1;
+  }
   vector<task_t> v;
   for (int i = 1; i < argc; i += 2) {
     task_t task = {0};
@@ -171,6 +178,7 @@ int main(int argc, char *argv[]) {
     *v2 = v;
     Coroutine *co = co_create([v2]() {
       poll_routine(v2);
+      delete v2;
     });
     printf("routine i %d\n", i);
     co_resume(co);

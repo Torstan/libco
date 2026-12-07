@@ -1,6 +1,8 @@
 #pragma once
 
 #include <memory>
+#include <type_traits>
+#include <utility>
 
 namespace co {
 
@@ -28,7 +30,7 @@ private:
 
 template<typename Func>
 std::unique_ptr<Task> make_task(Func&& func) {
-    return std::make_unique<LambdaTask<Func>>(std::forward<Func>(func));
+    return std::make_unique<LambdaTask<std::decay_t<Func>>>(std::forward<Func>(func));
 }
 
 } // namespace co

@@ -86,7 +86,7 @@ struct FutureState {
     bool failed() const noexcept {
         return _state == State::exception;
     }
-    void set(const T& value) noexcept {
+    void set(const T& value) noexcept(copy_noexcept) {
         assert(_state == State::future);
         new(&_u.value) T(value);
         _state = State::result;
@@ -122,8 +122,11 @@ struct FutureState {
         assert(_state == State::result);
         return std::move(_u.value);
     }
-    template<typename U = T>
-    std::enable_if_t<std::is_copy_constructible<U>::value, U> get_value() const& noexcept {
+    template<typename U = T,
+             std::enable_if_t<std::is_same<U, T>::value &&
+                                  std::is_copy_constructible<U>::value,
+                              int> = 0>
+    T get_value() const& noexcept(copy_noexcept) {
         assert(_state == State::result);
         return _u.value;
     }
@@ -192,7 +195,7 @@ public:
         do_set_value(std::move(result));
     }
     template <typename... A>
-    void set_value(A&&... a) noexcept {
+    void set_value(A&&... a) noexcept(std::is_nothrow_constructible_v<T, A&&...>) {
         assert(_state);
         _state->set(std::forward<A>(a)...);
         make_ready();
@@ -295,10 +298,16 @@ public:
         }
         return get_available_state().get();
     }
+    // Waits if pending, then consumes and returns the stored exception.
+    // Throws std::logic_error without consuming state if the Future holds a value
+    // or has no result state.
     std::exception_ptr get_exception() {
         if (_waiter) throw std::logic_error("Future already has a waiter");
-        if (!_promise && !_local_state.available()) {
-            throw std::logic_error("Future has no result state");
+        if (!state()->available()) {
+            wait();
+        }
+        if (!state()->failed()) {
+            throw std::logic_error("Future does not hold an exception");
         }
         return get_available_state().get_exception();
     }
