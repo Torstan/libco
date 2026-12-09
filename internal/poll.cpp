@@ -127,19 +127,7 @@ struct PollState {
   }
 };
 
-int PollInner(struct pollfd fds[], nfds_t nfds, int timeout,
-              detail::PollFunc poll_func) {
-  // Preserve native readiness/error semantics before using the async backend.
-  int ready = poll_func ? poll_func(fds, nfds, 0) : ::poll(fds, nfds, 0);
-  if (ready < 0 || timeout == 0) return ready;
-  for (nfds_t i = 0; i < nfds; ++i) {
-    if (fds[i].fd >= 0 && (fds[i].events & POLLPRI)) {
-      errno = EOPNOTSUPP;
-      return -1;
-    }
-  }
-  if (ready > 0) return ready;
-
+int WaitOnBackend(struct pollfd fds[], nfds_t nfds, int timeout) {
   EpollCtx *ep_ctx = co_get_epoll_ct();
   if (!ep_ctx) {
     if (errno == 0) errno = ENOMEM;
@@ -166,7 +154,31 @@ int PollInner(struct pollfd fds[], nfds_t nfds, int timeout,
   }
 }
 
+int PollInner(struct pollfd fds[], nfds_t nfds, int timeout,
+              detail::PollFunc poll_func) {
+  // Preserve native readiness/error semantics before using the async backend.
+  int ready = poll_func ? poll_func(fds, nfds, 0) : ::poll(fds, nfds, 0);
+  if (ready < 0 || timeout == 0) return ready;
+  for (nfds_t i = 0; i < nfds; ++i) {
+    if (fds[i].fd >= 0 && (fds[i].events & POLLPRI)) {
+      errno = EOPNOTSUPP;
+      return -1;
+    }
+  }
+  if (ready > 0) return ready;
+  return WaitOnBackend(fds, nfds, timeout);
+}
+
 } // namespace
+
+bool detail::WaitForReadableSocket(int fd) {
+  pollfd pfd{fd, POLLIN, 0};
+#if defined(__APPLE__)
+  return WaitOnBackend(&pfd, 1, -1) > 0;
+#else
+  return co_poll(&pfd, 1, -1) > 0;
+#endif
+}
 
 int detail::PollWait(struct pollfd fds[], nfds_t nfds, int timeout_ms,
                      PollFunc poll_func) {

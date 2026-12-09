@@ -1,0 +1,246 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Libco 运行时架构</title>
+<style>
+  :root {
+    color-scheme: light dark;
+    --bg: #f2f6fa;
+    --surface: #fff;
+    --grid: #d6e0ea;
+    --border: #818f9e;
+    --text: #0f1a26;
+    --muted: #4d6074;
+    --accent: #a34700;
+    --link: #145f99;
+    --mono: "IBM Plex Mono", ui-monospace, monospace;
+    font-size: 17px;
+  }
+  @media (prefers-color-scheme: dark) {
+    :root {
+      --bg: #0d1520;
+      --surface: #132031;
+      --grid: #22324a;
+      --border: #596b87;
+      --text: #e3ecf5;
+      --muted: #92a6bb;
+      --accent: #ffb547;
+      --link: #7cc0f0;
+    }
+  }
+  * { box-sizing: border-box; }
+  body {
+    margin: 0;
+    background: var(--bg);
+    color: var(--text);
+    font: 1rem/1.6 "IBM Plex Sans", "PingFang SC", "Noto Sans CJK SC", sans-serif;
+  }
+  main { max-width: 64rem; margin: auto; padding: 2rem 1.5rem 4.5rem; }
+  h1 { margin: 0; font-size: clamp(2.25rem, 5vw, 3.5rem); line-height: 1.15; }
+  h2 { font-size: 1.625rem; margin: 0 0 .75rem; }
+  p { max-width: 68ch; margin: 0 0 1rem; }
+  .lead { margin: .75rem 0 1.5rem; color: var(--muted); font-size: 1.25rem; }
+  nav { display: flex; flex-wrap: wrap; gap: .5rem 1.5rem; margin-bottom: 1rem; }
+  a { color: var(--link); text-underline-offset: .18em; }
+  a:focus-visible { outline: 2px solid var(--accent); outline-offset: 4px; }
+  code { font: .875em var(--mono); overflow-wrap: anywhere; }
+  section { margin-top: 3rem; padding-top: 1.5rem; border-top: 1px solid var(--grid); }
+  figure { margin: 0 0 1.5rem; }
+  figcaption { margin-top: .5rem; color: var(--muted); }
+  .frame {
+    border: 1px solid var(--grid);
+    border-radius: 4px;
+    background-color: var(--bg);
+    background-image: linear-gradient(var(--grid) 1px, transparent 1px),
+                      linear-gradient(90deg, var(--grid) 1px, transparent 1px);
+    background-size: 24px 24px;
+    overflow-x: auto;
+  }
+  .diagram { display: block; width: 100%; min-width: 940px; }
+  .diagram text { fill: var(--text); font-size: 17px; text-anchor: middle; }
+  .diagram .detail { fill: var(--muted); font-size: 14px; }
+  .diagram .zone { fill: var(--muted); font: 13px var(--mono); text-anchor: start; }
+  .diagram .label {
+    fill: var(--muted);
+    font-size: 13px;
+    stroke: var(--bg);
+    stroke-width: 5px;
+    paint-order: stroke;
+  }
+  .node rect { fill: var(--surface); stroke: var(--border); stroke-width: 1.5; rx: 4px; }
+  .node.key rect, .node:hover rect, .node:focus-visible rect { stroke: var(--accent); stroke-width: 2; }
+  .edge { fill: none; stroke: var(--muted); stroke-width: 1.6; marker-end: url(#arrow); }
+  .conditional { stroke-dasharray: 6 5; }
+  .tip { fill: var(--muted); }
+  .steps { display: flex; flex-wrap: wrap; gap: .75rem; padding: 0; margin: 0; list-style: none; }
+  .steps li { flex: 1 1 12rem; background: var(--surface); border: 1px solid var(--border); padding: .75rem; }
+  .steps strong { display: block; }
+  dl { display: grid; grid-template-columns: minmax(9rem, 1fr) minmax(0, 4fr); gap: .75rem; }
+  dt { font: .875rem/1.6 var(--mono); }
+  dd { margin: 0; max-width: 68ch; }
+  @media print {
+    body { color-scheme: light; }
+    .frame { overflow: visible; }
+    .diagram { min-width: 0; }
+    figure { break-inside: avoid; }
+  }
+</style>
+</head>
+<body>
+<main>
+<header>
+  <h1>Libco 运行时架构</h1>
+  <p class="lead">Libco 为 C++ 应用提供线程内协程，由每个线程的 <code>ThreadEnv</code> 调度执行、处理 I/O 与超时并恢复等待者。</p>
+</header>
+<nav aria-label="架构索引">
+  <a href="#execution">调度与回收</a>
+  <a href="#results">结果、通知与计时</a>
+  <a href="#io">I/O 等待</a>
+  <a href="#hooks">系统调用</a>
+  <a href="#echo">echo 收发</a>
+</nav>
+<figure>
+  <div class="frame">
+    <svg class="diagram" viewBox="0 0 960 494" role="img" aria-label="应用入口、线程内调度与等待、平台机制的分层关系">
+      <defs>
+        <marker id="arrow" markerWidth="9" markerHeight="8" refX="8" refY="4" orient="auto" markerUnits="userSpaceOnUse">
+          <path class="tip" d="M0 0 L9 4 L0 8 Z"/>
+        </marker>
+      </defs>
+      <text class="zone" x="26" y="27">调用入口</text>
+      <text class="zone" x="26" y="180">线程内状态</text>
+      <text class="zone" x="26" y="358">平台机制</text>
+      <path class="edge" d="M158 107 V193"/>
+      <path class="edge conditional" d="M480 107 V193"/>
+      <path class="edge conditional" d="M802 107 V193"/>
+      <path class="edge" d="M348 223 H290"/>
+      <path class="edge" d="M670 223 H612"/>
+      <path class="edge" d="M158 255 V371"/>
+      <path class="edge" d="M220 255 V327 H440 V371"/>
+      <path class="edge" d="M802 255 V371"/>
+      <path class="edge" d="M266 255 V293 H734 V371"/>
+      <path class="edge" d="M802 431 V457"/>
+      <text class="label" x="211" y="148">驱动或调度</text>
+      <text class="label" x="539" y="148">结果未就绪</text>
+      <text class="label" x="857" y="148">等待 I/O</text>
+      <text class="label" x="319" y="211">排队</text>
+      <text class="label" x="640" y="211">挂起</text>
+      <text class="label" x="194" y="306">切换</text>
+      <text class="label" x="350" y="322">取到期项</text>
+      <text class="label" x="849" y="306">注册 fd</text>
+      <text class="label" x="618" y="287">取得就绪批次</text>
+      <text class="label" x="864" y="451">注册或取事件</text>
+      <a class="node" href="#execution"><rect x="26" y="45" width="264" height="62"/>
+        <text x="158" y="72">Coroutine · ThreadWorker</text><text class="detail" x="158" y="94">async / schedule 提交 Task</text></a>
+      <a class="node" href="#results"><rect x="348" y="45" width="264" height="62"/>
+        <text x="480" y="72">Future / Promise · CoCond</text><text class="detail" x="480" y="94">取得结果或等待通知</text></a>
+      <a class="node" href="#io"><rect x="670" y="45" width="264" height="62"/>
+        <text x="802" y="72">co_poll · 系统调用 hook · echo</text><text class="detail" x="802" y="94">等待 socket 或其他 fd</text></a>
+      <a class="node key" href="#execution"><rect x="26" y="193" width="264" height="62"/>
+        <text x="158" y="220">ThreadEnv</text><text class="detail" x="158" y="242">任务、就绪、回收队列</text></a>
+      <a class="node" href="#results"><rect x="348" y="193" width="264" height="62"/>
+        <text x="480" y="220">WaitRecord</text><text class="detail" x="480" y="242">一次挂起、完成和清理</text></a>
+      <a class="node" href="#io"><rect x="670" y="193" width="264" height="62"/>
+        <text x="802" y="220">PollWait / 共享后端等待</text><text class="detail" x="802" y="242">预查、注册、回填结果</text></a>
+      <a class="node" href="#execution"><rect x="26" y="371" width="264" height="60"/>
+        <text x="158" y="397">RoutineContext / 栈</text><text class="detail" x="158" y="418">ucontext 或 x86-64 上下文</text></a>
+      <a class="node" href="#results"><rect x="348" y="371" width="264" height="60"/>
+        <text x="480" y="397">Timeout</text><text class="detail" x="480" y="418">保存截止时间，取出到期项</text></a>
+      <a class="node" href="#io"><rect x="670" y="371" width="264" height="60"/>
+        <text x="802" y="397">EpollCtx</text><text class="detail" x="802" y="418">fd 注册与就绪缓冲</text></a>
+      <text class="detail" x="802" y="476">内核 kqueue / epoll</text>
+    </svg>
+  </div>
+  <figcaption>虚线表示按条件发生的等待或注册。协程挂起时，<code>ThreadEnv</code> 可以运行同线程的其他协程。</figcaption>
+</figure>
+
+<section id="execution">
+  <h2>ThreadEnv 驱动协程并回收任务</h2>
+  <p>调用者通过 <code>co_create</code> 提供函数和栈选项，通过 <code>Resume</code> 驱动协程。worker 调用 <code>run_loop()</code> 处理当前线程的任务和事件。</p>
+  <figure>
+    <ol class="steps">
+      <li><strong>创建入口</strong><code>Coroutine</code> 持有函数、栈和所属环境。</li>
+      <li><strong>切换执行</strong><code>ThreadEnv</code> 维护调用关系，给 <code>RoutineContext::Switch</code> 传入两个上下文。</li>
+      <li><strong>完成回收</strong>任务和析构函数结束后，<code>Resume</code> 在调用者栈上登记，<code>Reap</code> 删除任务协程。</li>
+    </ol>
+    <figcaption>调用者创建的协程由调用者释放。可释放时点是启动前或结束后，且必须在拥有它的线程。</figcaption>
+  </figure>
+  <p>启动时先在单线程进程中完成 <code>fork()</code>，再创建 worker 并初始化各线程的环境。<a href="AGENTS.md">生命周期契约</a> · <a href="co_routine.cpp">调度源码</a> · <a href="thread_worker.cpp">worker</a> · <a href="internal/context.cpp">上下文切换</a> · <a href="internal/stack.h">栈</a></p>
+</section>
+
+<section id="results">
+  <h2>结果、通知和超时汇入 WaitRecord</h2>
+  <dl>
+    <dt>async / Task</dt><dd>调用者提交可调用对象。<code>async</code> 生成 Task 并通过 <code>schedule()</code> 入队，任务通过 Promise 写入结果或异常。<a href="co_async.h">async</a> · <a href="task.h">Task</a></dd>
+    <dt>Future / Promise</dt><dd>Future 持有一次结果或异常。结果未就绪时，一个等待者登记 <code>WaitRecord</code>，Promise 完成它。<a href="co_future.h">源码与等待契约</a></dd>
+    <dt>CoCond</dt><dd>调用者通过 <code>Timedwait</code> 等通知。<code>Signal</code> 和 <code>Broadcast</code> 按条件队列完成等待，到期路径由 <code>WaitTimer</code> 触发。<a href="co_cond.cpp">条件队列</a></dd>
+    <dt>Timeout</dt><dd><code>WaitTimer</code> 登记截止时间。时间轮在 <code>TakeAll</code> 中返回已到期项，把尚未到期的项放回相应槽位。<a href="internal/event.h">事件适配</a> · <a href="internal/timer_queue.h">时间轮</a></dd>
+    <dt>WaitRecord</dt><dd>等待完成时，<code>ThreadEnv</code> 将已挂起的协程放进就绪队列。复用同一个记录完成恢复前清理，避免重复恢复。<a href="internal/wait.h">等待接口</a> · <a href="co_routine.cpp">恢复与清理</a></dd>
+  </dl>
+</section>
+
+<section id="io">
+  <h2>通用 poll 和 echo 读等待共用后端</h2>
+  <p><code>co_poll</code> 接收 fd、事件掩码和超时，返回就绪数或错误。echo 在自有的非阻塞 TCP socket 返回 <code>EAGAIN</code> 后，等待可读事件再重试。</p>
+  <figure>
+    <div class="frame">
+      <svg class="diagram" viewBox="0 0 960 335" role="img" aria-label="macOS echo 读等待和通用 poll 汇入 WaitOnBackend">
+        <path class="edge" d="M172 93 V164 H322"/>
+        <path class="edge conditional" d="M788 93 V164 H638"/>
+        <path class="edge" d="M361 206 V228 H157 V244"/>
+        <path class="edge" d="M480 206 V244"/>
+        <path class="edge" d="M611 272 H671"/>
+        <text class="label" x="233" y="149">EAGAIN 后直接进入</text>
+        <text class="label" x="726" y="149">预查未就绪</text>
+        <text class="label" x="231" y="221">注册 fd</text>
+        <text class="label" x="510" y="228">挂起</text>
+        <text class="label" x="641" y="260">排队</text>
+        <a class="node key" href="#echo"><rect x="26" y="31" width="292" height="62"/>
+          <text x="172" y="58">macOS echo</text><text class="detail" x="172" y="80">WaitForReadableSocket · POLLIN</text></a>
+        <a class="node" href="internal/poll.cpp"><rect x="642" y="31" width="292" height="62"/>
+          <text x="788" y="58">co_poll / hooked poll</text><text class="detail" x="788" y="80">原生预查，已就绪或错误可直接返回</text></a>
+        <a class="node" href="internal/poll.cpp"><rect x="322" y="145" width="316" height="61"/>
+          <text x="480" y="172">WaitOnBackend</text><text class="detail" x="480" y="194">共享注册、回滚和结果回填</text></a>
+        <a class="node" href="internal/io_backend.cpp"><rect x="26" y="244" width="263" height="58"/>
+          <text x="157" y="269">EpollCtx</text><text class="detail" x="157" y="291">kqueue 注册 EVFILT_READ</text></a>
+        <a class="node" href="internal/wait.h"><rect x="349" y="244" width="262" height="58"/>
+          <text x="480" y="269">WaitRecord</text><text class="detail" x="480" y="291">就绪或到期时完成</text></a>
+        <a class="node" href="co_routine.cpp"><rect x="671" y="244" width="263" height="58"/>
+          <text x="802" y="269">ThreadEnv</text><text class="detail" x="802" y="291">先清理注册，再恢复协程</text></a>
+      </svg>
+    </div>
+    <figcaption>macOS echo 的 kqueue 注册会检查当前就绪状态。数据在 <code>EAGAIN</code> 和注册之间到达时，也能触发读事件。</figcaption>
+  </figure>
+  <p><code>EpollCtx</code> 通过 <code>kevent</code> 或 <code>epoll_ctl</code> 注册 fd。<code>ThreadEnv</code> 取出完整 I/O 批次，事件适配器和到期定时器完成等待，恢复前再解除注册。部分注册失败会回滚，撤销失败的后端记录停止派发。<a href="internal/io_backend.cpp">平台后端</a> · <a href="test/test_io_backend.cpp">回滚测试</a></p>
+  <p>通用等待支持重复 fd 归并和定时。echo 的读等待在 macOS 之外调用 <code>co_poll</code>。<a href="DECISIONS.md#echo-tcp-read-waits-on-macos">适用条件</a> · <a href="test/test_runtime_boundaries.cpp">读就绪与 EOF 测试</a></p>
+</section>
+
+<section id="hooks">
+  <h2>系统调用 hook 管理 fd 元数据和重试</h2>
+  <p>启用 hook 的协程可通过 POSIX <code>connect</code>、<code>read</code>、<code>write</code> 和 <code>poll</code> 进入适配层。它通过真实 libc 函数执行系统调用，按 fd 的用户标志、超时与调用结果选择重试或返回。</p>
+  <dl>
+    <dt>注册与更新</dt><dd><code>socket</code>、<code>co_accept</code> 建立 fd 元数据，<code>fcntl</code> 和 <code>setsockopt</code> 更新标志与超时，<code>close</code> 负责清理。</dd>
+    <dt>阻塞等待</dt><dd>适配层在 mutex 下复制 fd 元数据，释放锁后进入 I/O 等待。<code>connect</code> 通过就绪后读取 <code>SO_ERROR</code> 确认连接结果。</dd>
+    <dt>协程环境</dt><dd>托管变量由协程自己的环境状态处理，其余变量访问 libc 环境。</dd>
+  </dl>
+  <p><a href="co_hook_sys_call.cpp">系统调用适配源码</a> · <a href="internal/hook_state.h">环境状态</a> · <a href="README.md#compatibility-notes">兼容性约定</a></p>
+</section>
+
+<section id="echo">
+  <h2>echo worker 在所属线程完成收发</h2>
+  <p>压测客户端为每条 TCP 连接创建一个协程。服务端的接受协程按轮转把连接 fd 交给 worker。worker 的定时协程领取待分配 fd，并把 fd 交给该线程的空闲协程。</p>
+  <figure>
+    <ol class="steps">
+      <li><strong>客户端发出请求</strong><code>WriteAll</code> 发送 8 字节，随后读取回显。</li>
+      <li><strong>服务端收发</strong><code>read</code> 取得数据，<code>WriteAll</code> 原样返回。</li>
+      <li><strong>客户端记录完成</strong>累计取得 8 字节时增加成功计数，同一连接继续下一轮。</li>
+    </ol>
+    <figcaption>遇到 <code>EAGAIN</code> 时，读等待交给 <code>WaitForReadableSocket</code>，需要等待可写时使用 <code>co_poll</code>。</figcaption>
+  </figure>
+  <p><a href="example/example_echocli.cpp">客户端</a> · <a href="example/example_echosvr.cpp">服务端</a> · <a href="example/README.md">启动参数</a> · <a href="docs/runtime-architecture.md">运行时证据索引</a></p>
+</section>
+</main>
+</body>
+</html>

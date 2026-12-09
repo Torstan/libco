@@ -18,6 +18,7 @@ available.
 */
 
 #include "co_routine.h"
+#include "internal/poll.h"
 #include "internal/util.h"
 #include "thread_worker.h"
 
@@ -209,8 +210,7 @@ static void *readwrite_routine(const stEndPoint& ep) {
           break;
         }
         if (-1 == ret && EAGAIN == errno) {
-          pollfd pf{task.fd, POLLIN, 0};
-          if (co_poll(&pf, 1, -1) > 0) continue;
+          if (detail::WaitForReadableSocket(task.fd)) continue;
         }
         CloseClient(&task);
         AddFailCnt();

@@ -18,7 +18,7 @@
 | 结果 / Future、Promise | `co_future.h`；保留结果与异常状态，删除 Continuation | 管理单次结果、异常及结果生命周期；只完成等待记录，不了解栈、Context 链或运行队列。 |
 | 条件等待 / CoCond | `co_cond.h/.cpp`；原链表节点移入实现文件 | 管理通知顺序；节点、定时器和等待清理均由实现隐藏。 |
 | 等待协调 | 新内部文件 `internal/wait.h`，实现位于 `co_routine.cpp` | `WaitRecord` 表示一次等待，提供挂起、完成及恢复前清理。私有继承链表节点，仅授权对应链表实现及必要的执行层友元访问连接字段。 |
-| poll 语义 | `internal/poll.h/.cpp`；从 `co_routine.cpp` 提取，合并 hook 中重复归并逻辑 | 一份 `PollWait` 同时服务 `co_poll` 和 hooked `poll`；封装 fd 合并、注册、回滚、结果回填及计数。 |
+| poll 语义 | `internal/poll.h/.cpp`，供 `co_poll`、hooked `poll` 和 echo 读等待使用 | `PollWait` 处理通用 fd 归并和原生预查。macOS echo 的 `WaitForReadableSocket` 在 `read` 返回 `EAGAIN` 后共用后端注册、回滚和等待记录。 |
 | I/O 机制 | `internal/io_backend.h/.cpp`；继续使用原 epoll/kqueue 实现 | 每个实例拥有内核队列、结果缓冲和注册表；事件以 poll 掩码与不透明数据指针传递，内部 `fd()` 入口保留用于检查。定时器和就绪队列属于 ThreadEnv。 |
 | 时间机制 | `internal/timer_queue.h`；将原混合事件节点拆为纯 `TimerItem` | `TakeAll` 只返回已到期项，内部完成未到期项的重新入轮；`Remove` 封装幂等移除。不包含平台事件、恢复函数或协程指针。 |
 | 事件适配 | `internal/event.h`；收窄原事件记录 | `IoSource` 将 I/O 结果交给等待实现；`WaitTimer` 将到期映射到等待完成。调度语义留在时间轮之外。 |
@@ -39,7 +39,7 @@
 
 信息隐藏采用必要的两种方式：非模板对象通过私有 `Impl` 隐藏布局；模板 Future 仅依赖窄的内部等待定义。没有增加后端继承体系或可替换调度策略。新增等待记录和事件适配用于现有三个等待场景；新增 poll 文件用于消除两个入口的重复实现；新增 hook 内部头用于移除公开的环境指针访问入口。
 
-常用入口名称和参数保持不变，但不承诺 ABI 兼容。`Coroutine::Run/SetMain/GetSysEnvs`、`ThreadEnv::Epoll`、Worker 的 Context 操作不再公开；`co_get_epoll_ct` 仅在内部头声明。直接使用这些实现细节的代码需要调整，两个 echo 示例已改用现有 `co_poll`。
+常用入口名称和参数保持不变，但不承诺 ABI 兼容。`Coroutine::Run/SetMain/GetSysEnvs`、`ThreadEnv::Epoll`、Worker 的 Context 操作不再公开；`co_get_epoll_ct` 仅在内部头声明。直接使用这些实现细节的代码需要调整。两个 echo 示例通过 `WaitForReadableSocket` 等待独占 TCP socket 的读就绪，连接和写等待使用 `co_poll`。[macOS echo 读等待决策](../DECISIONS.md#echo-tcp-read-waits-on-macos)
 
 ## 附录
 
@@ -72,8 +72,10 @@ flowchart TD
   Cond[CoCond] --> Wait
   Hook[系统调用 hook] --> Poll[内部 PollWait]
   PublicPoll[co_poll] --> Poll
-  Poll --> Wait
-  Poll --> IO[I/O 后端实例]
+  Poll --> BackendWait[共享 I/O 等待]
+  Echo[macOS echo 读返回 EAGAIN] --> BackendWait
+  BackendWait --> Wait
+  BackendWait --> IO[I/O 后端实例]
   Wait --> Env
   Env --> Context[Context / 栈]
   Env --> IO

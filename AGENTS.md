@@ -39,7 +39,7 @@ when a concrete requirement justifies them.
 | `CoCond` | `co_cond.h/.cpp` | Owns condition waiters and notification order. Keep waiter nodes, timer records, and list operations in the implementation; expose `Signal`, `Broadcast`, and `Timedwait`. |
 | `async` / `Task` | `co_async.h`, `task.h` | Reuses the existing callable-to-Task wrapping and `schedule()` entry. `async` connects a task to a Promise; do not introduce another executor layer. |
 | `WaitRecord` | `internal/wait.h`, implementation in `co_routine.cpp` | Coordinates one suspension, idempotent completion, and cleanup before resumption. Keep queue links private and accessible only to the authorized runtime and list implementation. |
-| poll semantics | `internal/poll.h/.cpp` | One `PollWait` implementation serves `co_poll` and hooked `poll`. Owns fd merging, registration/rollback, result mapping, and result counting. |
+| poll semantics | `internal/poll.h/.cpp` | `PollWait` serves `co_poll` and hooked `poll`. On macOS, `WaitForReadableSocket` takes an echo socket directly to the shared backend wait after `read` returns `EAGAIN`. The module owns fd merging, registration/rollback, result mapping, and result counting. |
 | I/O backend | `internal/io_backend.h/.cpp` | `EpollCtx` owns one kernel queue and its registration/result storage. Hide epoll/kqueue details behind poll event masks and opaque payloads. Do not place timers or coroutine ready queues here. |
 | Timers | `internal/timer_queue.h` | `Timeout` owns deadlines and time-wheel placement. `TakeAll` returns only expired items and retains future deadlines internally; `Remove` encapsulates unlinking. No platform events or coroutine resumption logic. |
 | Event adapters | `internal/event.h` | `IoSource` and `WaitTimer` translate I/O readiness and timer expiry into wait completion. Keep this coordination outside the backend and pure timer implementation. |
@@ -55,6 +55,7 @@ async -> Task / schedule -> ThreadEnv
 ThreadWorker / Coroutine lifecycle -> ThreadEnv
 Future / Promise / CoCond / PollWait -> WaitRecord -> ThreadEnv
 co_poll / hooked poll -> PollWait -> EpollCtx
+macOS echo read after EAGAIN -> WaitForReadableSocket -> EpollCtx / WaitRecord
 CoCond / PollWait -> WaitTimer -> ThreadEnv's Timeout
 ThreadEnv -> RoutineContext / EpollCtx / Timeout
 ```
@@ -115,6 +116,8 @@ ThreadEnv -> RoutineContext / EpollCtx / Timeout
 
 ## Architecture Evidence and Verification
 
+- See [architecture.html](architecture.html) for the layered runtime and echo
+  wait diagrams, including the [macOS echo read wait decision](DECISIONS.md#echo-tcp-read-waits-on-macos).
 - See [runtime-architecture.md](docs/runtime-architecture.md) for the detailed
   design and evidence index. The startup contract in this file also applies to
   architecture examples and tests.

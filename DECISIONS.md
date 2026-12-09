@@ -31,3 +31,21 @@ Supporting TCP urgent data required a separate receive wait and a third
 kqueue filter. The read and write filters on the mainline cover the ordinary
 socket operations. Revisit this boundary if an application needs to suspend a
 coroutine until priority data arrives.
+
+## Echo TCP read waits on macOS
+
+Accepted on 2026-12-09. After `read` returns `EAGAIN`, the echo client and
+server use an internal read wait for their nonblocking TCP sockets. The waiting
+coroutine owns the socket, is its sole reader, uses the default `SO_RCVLOWAT`,
+and keeps the fd open until the wait completes. On macOS, the internal entry
+registers `EVFILT_READ` directly through the existing backend and `WaitRecord`.
+Registration checks whether data arrived between the failed read and the wait.
+
+With 400 connections and 8-byte requests, the native readiness probe found the
+socket ready in fewer than 0.2% of measured read waits. Bypassing it removes
+one system call per wait. The public `co_poll` and hooked `poll` entries use
+the native probe to preserve readiness and error semantics for general
+descriptors. On other platforms, the echo read wait uses `co_poll`.
+
+Revisit this boundary if the echo sockets gain multiple readers or configurable
+receive low-water marks. The internal entry can return to `co_poll` at one site.

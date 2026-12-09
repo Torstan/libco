@@ -5,6 +5,7 @@
 #include "task.h"
 #include "internal/io_backend.h"
 #include "internal/event.h"
+#include "internal/poll.h"
 #include "internal/util.h"
 #include <cstdio>
 #include <cstdlib>
@@ -467,6 +468,38 @@ static void make_tcp_pair(int &client, int &server, AcceptFunction accept_connec
   server = accept_connection(listener, nullptr, nullptr);
   require(server >= 0);
   close(listener);
+}
+
+static void owned_socket_read_wait() {
+  int peer, fd;
+  make_tcp_pair(peer, fd);
+  require(fcntl(fd, F_SETFL, O_NONBLOCK) == 0);
+  bool ready_for_eof = false;
+  bool done = false;
+  auto *reader = co::co_create([&] {
+    char byte;
+    require(read(fd, &byte, 1) == -1 && errno == EAGAIN);
+    require(write(peer, "A", 1) == 1);
+    pollfd ready{fd, POLLIN, 0};
+    require(::poll(&ready, 1, 500) == 1 && (ready.revents & POLLIN));
+    require(co::detail::WaitForReadableSocket(fd));
+    require(read(fd, &byte, 1) == 1 && byte == 'A');
+
+    require(read(fd, &byte, 1) == -1 && errno == EAGAIN);
+    ready_for_eof = true;
+    require(co::detail::WaitForReadableSocket(fd));
+    require(read(fd, &byte, 1) == 0);
+    done = true;
+  });
+  require(reader != nullptr);
+  co::co_resume(reader);
+  co::co_eventloop(stop_when_done, &ready_for_eof);
+  require(!done);
+  require(shutdown(peer, SHUT_WR) == 0);
+  co::co_eventloop(stop_when_done, &done);
+  co::co_free(reader);
+  close(fd);
+  close(peer);
 }
 
 static short native_poll_events(int fd, short events) {
@@ -1047,6 +1080,7 @@ int main(int argc, char **argv) {
     {"hook", "coroutine-managed stream reads reject SO_RCVLOWAT above one", hook_rejects_stream_rcvlowat},
     {"hook", "setenv/unsetenv/getenv handle null inputs and empty co_set_env_list", hook_setenv_null_and_env_list},
     {"create", "empty co_create returns EINVAL and uninitialized co_yield_ct throws", create_empty_and_yield_uninit},
+    {"echo-read", "owned TCP read wait handles already queued data and later EOF", owned_socket_read_wait},
     {"poll", "kqueue/epoll reports POLLRDNORM, POLLHUP, and HUP/ERR-only waits", poll_kqueue_events_and_hup},
     {"poll", "co_poll and hooked poll reject priority waits even with ordinary readiness", poll_rejects_priority_wait},
     { "wait", "Future completed through event loop after Promise move", pending_future_eventloop},
