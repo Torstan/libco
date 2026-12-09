@@ -36,7 +36,6 @@ class WaitTimer;
 class WaitRecord;
 void*& CoroutineEnvs(Coroutine&);
 }
-struct CoroutineDeleter;
 class ThreadEnvTls;
 class ThreadEnv;
 class ThreadWorker;
@@ -70,13 +69,11 @@ private:
 
   struct Impl;
   std::unique_ptr<Impl> impl_;
-  static int Entry(void*, void*);
   int Run();
 
   friend class ThreadEnv;
   friend void*& detail::CoroutineEnvs(Coroutine&);
   friend class detail::WaitRecord;
-  friend struct CoroutineDeleter;
 };
 
 // ThreadEnv - per-thread coroutine environment (epoll + scheduler state)
@@ -97,7 +94,6 @@ private:
   void EventLoop(int (*callback)(void*), void *arg);
   void Reap();
   void RunLoop(bool forever);
-  static int LoopCallback(void *arg);
   friend class Coroutine;
   friend class detail::WaitRecord;
   friend class detail::WaitTimer;
