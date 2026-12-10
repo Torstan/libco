@@ -14,6 +14,7 @@ public:
   explicit WaitTimer(WaitRecord& waiter) : waiter_(waiter) {}
   ~WaitTimer() { Cancel(); }
   int Arm(unsigned long long deadline);
+  int ArmAfter(int timeout_ms);
   void Cancel() noexcept { Timeout::Remove(this); }
 private:
   WaitRecord& waiter_;

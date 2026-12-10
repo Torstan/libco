@@ -18,6 +18,7 @@ available.
 */
 
 #include "coctx.h"
+#include <stdint.h>
 #include <stdio.h>
 #include <string.h>
 
@@ -86,6 +87,9 @@ enum {
 // 64 bit
 extern "C" {
 extern void coctx_swap(coctx_t *, coctx_t *) asm("coctx_swap");
+#if defined(__aarch64__)
+extern void coctx_trampoline() asm("coctx_trampoline");
+#endif
 };
 
 int coctx_init(coctx_t *ctx) {
@@ -125,6 +129,29 @@ int coctx_make(coctx_t *ctx, coctx_func_t func, const void *s, const void *s1) {
 
   ctx->regs[kRDI] = (char *)s;
   ctx->regs[kRSI] = (char *)s1;
+  return 0;
+}
+#elif defined(__aarch64__)
+enum {
+  kArmX19 = 0,
+  kArmX20 = 1,
+  kArmX21 = 2,
+  kArmX29 = 10,
+  kArmX30 = 11,
+  kArmSP = 12,
+};
+
+int coctx_make(coctx_t *ctx, coctx_func_t func, const void *s, const void *s1) {
+  uintptr_t top = reinterpret_cast<uintptr_t>(ctx->ss_sp + ctx->ss_size);
+  top &= ~uintptr_t(15);
+
+  memset(ctx->regs, 0, sizeof(ctx->regs));
+  ctx->regs[kArmX19] = reinterpret_cast<void *>(func);
+  ctx->regs[kArmX20] = const_cast<void *>(s);
+  ctx->regs[kArmX21] = const_cast<void *>(s1);
+  ctx->regs[kArmX29] = nullptr;
+  ctx->regs[kArmX30] = reinterpret_cast<void *>(&coctx_trampoline);
+  ctx->regs[kArmSP] = reinterpret_cast<void *>(top);
   return 0;
 }
 

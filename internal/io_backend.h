@@ -35,6 +35,9 @@ public:
   int wait(int timeout_ms = 1);
   int add(int fd, const IoEvent *event);
   int del(int fd);
+  void *watchAttach(int fd, void *data);
+  int watchUpdate(void *handle, short events);
+  void watchDetach(void *handle) noexcept;
   IoEvent event(int index) const;
   int fd() const;
 private:

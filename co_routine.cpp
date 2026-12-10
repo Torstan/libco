@@ -298,6 +298,11 @@ int WaitTimer::Arm(unsigned long long deadline) {
   }
   return waiter_.owner_->impl_->timers_.AddItem(this, now);
 }
+int WaitTimer::ArmAfter(int timeout_ms) {
+  const auto now = GetTickMS();
+  expire_time_ms = now + static_cast<unsigned long long>(timeout_ms);
+  return waiter_.owner_->impl_->timers_.AddItem(this, now);
+}
 } // namespace detail
 
 void ThreadEnv::RunLoop(bool forever) {

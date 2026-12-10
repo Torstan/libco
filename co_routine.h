@@ -113,6 +113,29 @@ int co_poll(struct pollfd fds[], nfds_t nfds, int timeout_ms);
 int co_accept(int fd, struct sockaddr *addr, socklen_t *len);
 void co_eventloop(pfn_co_eventloop_t func, void *arg);
 
+// Persistent per-thread watcher for one nonblocking descriptor.
+// At most one coroutine may wait on readability and one on writability at once.
+// Detach before closing or reusing the descriptor on the owning thread.
+class FdWatcher {
+public:
+  FdWatcher();
+  ~FdWatcher();
+  FdWatcher(const FdWatcher &) = delete;
+  FdWatcher &operator=(const FdWatcher &) = delete;
+  FdWatcher(FdWatcher &&) noexcept;
+  FdWatcher &operator=(FdWatcher &&) noexcept;
+
+  int waitRead(int fd, int timeout_ms, short *revents = nullptr);
+  int waitWrite(int fd, int timeout_ms, short *revents = nullptr);
+  void cancel() noexcept;
+  void cancelRead() noexcept;
+  void detach() noexcept;
+
+private:
+  struct Impl;
+  std::unique_ptr<Impl> impl_;
+};
+
 inline Coroutine* co_create(std::function<void()>&& func) {
   return Coroutine::Create(std::move(func));
 }

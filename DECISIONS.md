@@ -49,3 +49,25 @@ descriptors. On other platforms, the echo read wait uses `co_poll`.
 
 Revisit this boundary if the echo sockets gain multiple readers or configurable
 receive low-water marks. The internal entry can return to `co_poll` at one site.
+
+## Native ARM64 context switching and persistent `FdWatcher`
+
+Accepted on 2026-12-10. On ARM64 (including Apple Silicon macOS), `libco` now
+uses native assembly `coctx_swap` (`internal/coctx_swap.S`) saving callee-saved
+general-purpose registers (`x19`–`x30`), `sp`, and floating-point registers
+(`d8`–`d15`) instead of POSIX `swapcontext`. In addition, `co::FdWatcher`
+provides per-thread persistent registration over `EpollCtx` (`watchAttach`,
+`watchUpdate`, `watchDetach`) for single-reader / single-writer nonblocking
+descriptors, batching kqueue filter changes into `EpollCtx::wait()` and lazily
+disabling filters only when an event fires without an active waiter.
+
+Under depth-1 TCP proxy workloads on macOS arm64, `co_poll` spent ~50% of worker
+time in its pre-wait `::poll(..., 0)` probe, ~12% in per-wait `kevent(EV_ADD)` /
+`kevent(EV_DELETE)` and hash-table churn, and ~14% in `swapcontext` syscalls
+(`sigprocmask`, `__sigaltstack`, `__getrlimit`). Replacing `swapcontext` with
+native `coctx_swap` and exposing `FdWatcher` keeps the coroutine execution model
+intact while eliminating those per-wait syscalls. General `co_poll` and hooked
+`poll` keep their existing semantics and rollback tests unchanged.
+
+Revisit if `FdWatcher` needs multiple concurrent waiters for the same direction
+on one descriptor or cross-thread cancellation.

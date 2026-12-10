@@ -31,6 +31,9 @@ struct coctx_param_t {
 struct coctx_t {
 #if defined(__i386__)
   void *regs[8];
+#elif defined(__aarch64__)
+  // x19-x30 (12), sp (1), pad (1), d8-d15 (8)
+  void *regs[22];
 #else
   void *regs[14];
 #endif

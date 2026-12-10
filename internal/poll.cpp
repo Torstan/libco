@@ -221,4 +221,218 @@ int detail::PollWait(struct pollfd fds[], nfds_t nfds, int timeout_ms,
   return ret;
 }
 
+struct FdWatcher::Impl : detail::IoSource {
+  struct WaitSlot {
+    Impl *owner;
+    bool is_read;
+    short revents{0};
+    detail::WaitRecord wait;
+    detail::WaitTimer timer{wait};
+
+    WaitSlot(Impl *o, bool r) : owner(o), is_read(r) {
+      wait.SetCleanup([](void *arg) noexcept {
+        static_cast<WaitSlot *>(arg)->Detach();
+      }, this);
+    }
+    ~WaitSlot() {
+      Detach();
+      wait.SetCleanup(nullptr, nullptr);
+    }
+    void Detach() noexcept {
+      timer.Cancel();
+      if (!owner) return;
+      WaitSlot *&slot = is_read ? owner->read_slot : owner->write_slot;
+      if (slot == this) slot = nullptr;
+      owner = nullptr;
+    }
+  };
+
+  EpollCtx *ep_ctx{nullptr};
+  void *handle{nullptr};
+  int fd{-1};
+  WaitSlot *read_slot{nullptr};
+  WaitSlot *write_slot{nullptr};
+  short active_mask{0};
+
+  static void OnIoEvent(detail::IoSource *source, uint32_t events) {
+    auto *self = static_cast<Impl *>(source);
+    const short ev = static_cast<short>(events);
+    bool handled_read = false;
+    bool handled_write = false;
+    if (self->read_slot && (ev & (POLLIN | POLLERR | POLLHUP))) {
+      WaitSlot *slot = self->read_slot;
+      self->read_slot = nullptr;
+      slot->owner = nullptr;
+      slot->revents |= ev;
+      slot->wait.Complete();
+      handled_read = true;
+    }
+    if (self->write_slot && (ev & (POLLOUT | POLLERR | POLLHUP))) {
+      WaitSlot *slot = self->write_slot;
+      self->write_slot = nullptr;
+      slot->owner = nullptr;
+      slot->revents |= ev;
+      slot->wait.Complete();
+      handled_write = true;
+    }
+    short new_mask = self->active_mask;
+    if ((ev & (POLLIN | POLLERR | POLLHUP)) && !handled_read && !self->read_slot) {
+      new_mask &= ~POLLIN;
+    }
+    if (handled_write || ((ev & (POLLOUT | POLLERR | POLLHUP)) && !self->write_slot)) {
+      new_mask &= ~POLLOUT;
+    }
+    if (new_mask != self->active_mask && self->handle) {
+      if (self->ep_ctx->watchUpdate(self->handle, new_mask) == 0) {
+        self->active_mask = new_mask;
+      }
+    }
+  }
+
+  void cancelRead() noexcept {
+    if (read_slot) {
+      WaitSlot *slot = read_slot;
+      read_slot = nullptr;
+      slot->owner = nullptr;
+      slot->revents |= POLLHUP;
+      slot->wait.Complete();
+    }
+  }
+
+  void cancelWrite() noexcept {
+    if (write_slot) {
+      WaitSlot *slot = write_slot;
+      write_slot = nullptr;
+      slot->owner = nullptr;
+      slot->revents |= POLLHUP;
+      slot->wait.Complete();
+    }
+  }
+
+  void detach() noexcept {
+    cancelRead();
+    cancelWrite();
+    if (handle) {
+      ep_ctx->watchDetach(handle);
+      handle = nullptr;
+    }
+    ep_ctx = nullptr;
+    fd = -1;
+    active_mask = 0;
+  }
+
+  int waitEvent(int target_fd, bool is_read, int timeout_ms, short *revents) {
+    if (revents) *revents = 0;
+    if (target_fd < 0) {
+      errno = EBADF;
+      return -1;
+    }
+    if (timeout_ms == 0) {
+      pollfd pfd{target_fd,
+                 is_read ? short(POLLIN | POLLERR | POLLHUP)
+                         : short(POLLOUT | POLLERR | POLLHUP),
+                 0};
+      int ready = ::poll(&pfd, 1, 0);
+      if (ready > 0 && revents) *revents = pfd.revents;
+      return ready;
+    }
+    EpollCtx *ctx = co_get_epoll_ct();
+    if (!ctx) {
+      if (errno == 0) errno = ENOMEM;
+      return -1;
+    }
+    if (handle && (fd != target_fd || ep_ctx != ctx)) {
+      detach();
+    }
+    if (!handle) {
+      notify = OnIoEvent;
+      handle = ctx->watchAttach(target_fd, static_cast<detail::IoSource *>(this));
+      if (!handle) return -1;
+      ep_ctx = ctx;
+      fd = target_fd;
+      active_mask = 0;
+    }
+    WaitSlot *&active_slot = is_read ? read_slot : write_slot;
+    if (active_slot != nullptr) {
+      errno = EBUSY;
+      return -1;
+    }
+    const short bit = is_read ? POLLIN : POLLOUT;
+    if (!(active_mask & bit)) {
+      const short next_mask = static_cast<short>(active_mask | bit);
+      if (ep_ctx->watchUpdate(handle, next_mask) < 0) return -1;
+      active_mask = next_mask;
+    }
+
+    try {
+      WaitSlot slot(this, is_read);
+      if (timeout_ms > 0 && slot.timer.ArmAfter(timeout_ms) != 0) {
+        errno = EINVAL;
+        return -1;
+      }
+      active_slot = &slot;
+      slot.wait.Suspend();
+      slot.Detach();
+      if (revents) *revents = slot.revents;
+      return slot.revents != 0 ? 1 : 0;
+    } catch (const std::bad_alloc &) {
+      errno = ENOMEM;
+      return -1;
+    } catch (const std::logic_error &) {
+      errno = EINVAL;
+      return -1;
+    }
+  }
+};
+
+FdWatcher::FdWatcher() = default;
+FdWatcher::~FdWatcher() { detach(); }
+FdWatcher::FdWatcher(FdWatcher &&) noexcept = default;
+FdWatcher &FdWatcher::operator=(FdWatcher &&other) noexcept {
+  if (this != &other) {
+    detach();
+    impl_ = std::move(other.impl_);
+  }
+  return *this;
+}
+
+int FdWatcher::waitRead(int fd, int timeout_ms, short *revents) {
+  if (!impl_) {
+    try {
+      impl_ = std::make_unique<Impl>();
+    } catch (const std::bad_alloc &) {
+      errno = ENOMEM;
+      return -1;
+    }
+  }
+  return impl_->waitEvent(fd, true, timeout_ms, revents);
+}
+
+int FdWatcher::waitWrite(int fd, int timeout_ms, short *revents) {
+  if (!impl_) {
+    try {
+      impl_ = std::make_unique<Impl>();
+    } catch (const std::bad_alloc &) {
+      errno = ENOMEM;
+      return -1;
+    }
+  }
+  return impl_->waitEvent(fd, false, timeout_ms, revents);
+}
+
+void FdWatcher::cancel() noexcept {
+  if (impl_) {
+    impl_->cancelRead();
+    impl_->cancelWrite();
+  }
+}
+
+void FdWatcher::cancelRead() noexcept {
+  if (impl_) impl_->cancelRead();
+}
+
+void FdWatcher::detach() noexcept {
+  if (impl_) impl_->detach();
+}
+
 } // namespace co
