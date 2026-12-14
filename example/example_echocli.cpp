@@ -17,40 +17,38 @@ available.
 * limitations under the License.
 */
 
+#include <arpa/inet.h>
+#include <errno.h>
+#include <fcntl.h>
+#include <netinet/in.h>
+#include <signal.h>
+#include <stdint.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#include <sys/socket.h>
+#include <sys/un.h>
+#include <time.h>
+#include <unistd.h>
+
+#include <atomic>
+#include <stack>
+#include <thread>
+
 #include "co_routine.h"
 #include "internal/poll.h"
 #include "internal/util.h"
 #include "thread_worker.h"
 
-#include <errno.h>
-#include <string.h>
-#include <unistd.h>
-
-#include <atomic>
-#include <stack>
-#include <stdint.h>
-#include <stdio.h>
-#include <stdlib.h>
-#include <thread>
-#include <time.h>
-
-#include <arpa/inet.h>
-#include <fcntl.h>
-#include <netinet/in.h>
-#include <signal.h>
-#include <sys/socket.h>
-#include <sys/un.h>
-#include <unistd.h>
-
 using namespace std;
 using namespace co;
 struct stEndPoint {
-  char *ip;
+  char* ip;
   unsigned short int port;
 };
 
 struct client_task_t {
-  Coroutine *co;
+  Coroutine* co;
   int fd;
 };
 
@@ -59,10 +57,10 @@ static int SetNonBlock(int fd) {
   if (flags < 0) {
     return -1;
   }
-  return fcntl(fd, F_SETFL, flags | O_NONBLOCK | O_NDELAY);
+  return fcntl(fd, F_SETFL, flags | O_NONBLOCK);
 }
 
-static void CloseClient(client_task_t *task) {
+static void CloseClient(client_task_t* task) {
   if (task->fd < 0) {
     return;
   }
@@ -70,7 +68,7 @@ static void CloseClient(client_task_t *task) {
   task->fd = -1;
 }
 
-static bool WriteAll(int fd, const char *buf, int len) {
+static bool WriteAll(int fd, const char* buf, int len) {
   int written = 0;
   while (written < len) {
     int ret = write(fd, buf + written, len - written);
@@ -79,7 +77,7 @@ static bool WriteAll(int fd, const char *buf, int len) {
       continue;
     }
     if (-1 == ret && EAGAIN == errno) {
-      struct pollfd pf = {0};
+      struct pollfd pf = {};
       pf.fd = fd;
       pf.events = (POLLOUT | POLLERR | POLLHUP);
       co_poll(&pf, 1, 1000);
@@ -90,14 +88,13 @@ static bool WriteAll(int fd, const char *buf, int len) {
   return true;
 }
 
-static void SetAddr(const char *pszIP, const unsigned short shPort,
-                    struct sockaddr_in &addr) {
-  bzero(&addr, sizeof(addr));
+static void SetAddr(const char* pszIP, const unsigned short shPort, struct sockaddr_in& addr) {
+  memset(&addr, 0, sizeof(addr));
   addr.sin_family = AF_INET;
   addr.sin_port = htons(shPort);
   int nIP = 0;
-  if (!pszIP || '\0' == *pszIP || 0 == strcmp(pszIP, "0") ||
-      0 == strcmp(pszIP, "0.0.0.0") || 0 == strcmp(pszIP, "*")) {
+  if (!pszIP || '\0' == *pszIP || 0 == strcmp(pszIP, "0") || 0 == strcmp(pszIP, "0.0.0.0") ||
+      0 == strcmp(pszIP, "*")) {
     nIP = htonl(INADDR_ANY);
   } else {
     nIP = inet_addr(pszIP);
@@ -119,17 +116,15 @@ void PrintStat() {
   size_t succ_cnt = iSuccCnt.exchange(0, std::memory_order_relaxed);
   size_t fail_cnt = iFailCnt.exchange(0, std::memory_order_relaxed);
   if (now > time_old && time_old != 0) {
-    printf("time delta %.2lf qps %ld Succ Cnt %ld Fail Cnt %ld\n",
-           time_delta / 1000000.0,
+    printf("time delta %.2lf qps %ld Succ Cnt %ld Fail Cnt %ld\n", time_delta / 1000000.0,
            succ_cnt * 1000000 / time_delta, succ_cnt, fail_cnt);
   }
 }
 
-static void *readwrite_routine(const stEndPoint& ep) {
-
+static void* readwrite_routine(const stEndPoint& ep) {
   co_enable_hook_sys();
 
-  const stEndPoint *endpoint = &ep;
+  const stEndPoint* endpoint = &ep;
   constexpr size_t kSendBufSize = 8;
   size_t total_recv_size = 0;
   char str[kSendBufSize] = "sarlmol";
@@ -147,10 +142,10 @@ static void *readwrite_routine(const stEndPoint& ep) {
       }
       struct sockaddr_in addr;
       SetAddr(endpoint->ip, endpoint->port, addr);
-      ret = connect(task.fd, (struct sockaddr *)&addr, sizeof(addr));
+      ret = connect(task.fd, (struct sockaddr*)&addr, sizeof(addr));
 
       if (ret < 0 && (errno == EALREADY || errno == EINPROGRESS)) {
-        struct pollfd pf = {0};
+        struct pollfd pf = {};
         pf.fd = task.fd;
         pf.events = (POLLOUT | POLLERR | POLLHUP);
         co_poll(&pf, 1, 200);
@@ -158,8 +153,7 @@ static void *readwrite_routine(const stEndPoint& ep) {
         int error = 0;
         uint32_t socklen = sizeof(error);
         errno = 0;
-        ret = getsockopt(task.fd, SOL_SOCKET, SO_ERROR, (void *)&error,
-                         &socklen);
+        ret = getsockopt(task.fd, SOL_SOCKET, SO_ERROR, (void*)&error, &socklen);
         if (ret == -1) {
           // printf("getsockopt ERROR ret %d %d:%s\n", ret, errno,
           // strerror(errno));
@@ -221,27 +215,25 @@ static void *readwrite_routine(const stEndPoint& ep) {
       }
     }
   }
-  return 0;
+  return nullptr;
 }
 
-int main(int argc, char *argv[]) {
+int main(int /*argc*/, char* argv[]) {
   stEndPoint endpoint;
   endpoint.ip = argv[1];
-  endpoint.port = atoi(argv[2]);
-  int cnt = atoi(argv[3]);
-  int proccnt = atoi(argv[4]);
+  endpoint.port = static_cast<unsigned short>(strtol(argv[2], nullptr, 10));
+  int cnt = static_cast<int>(strtol(argv[3], nullptr, 10));
+  int proccnt = static_cast<int>(strtol(argv[4], nullptr, 10));
 
   struct sigaction sa{};
   sa.sa_handler = SIG_IGN;
   sigaction(SIGPIPE, &sa, nullptr);
 
   for (int k = 0; k < proccnt; k++) {
-    std::thread *t = new std::thread([k, cnt, ep = endpoint]() {
+    std::thread* t = new std::thread([k, cnt, ep = endpoint]() {
       ThreadWorker worker(k);
       for (int i = 0; i < cnt; i++) {
-        Coroutine *co = co_create([ep]() {
-          readwrite_routine(ep);
-        });
+        Coroutine* co = co_create([ep]() { readwrite_routine(ep); });
         co->Resume();
       }
       worker.run_loop();

@@ -17,9 +17,6 @@ available.
 * limitations under the License.
 */
 
-#include <sys/socket.h>
-#include <sys/time.h>
-
 #include <dlfcn.h>
 #include <errno.h>
 #include <fcntl.h>
@@ -27,6 +24,8 @@ available.
 #include <stdarg.h>
 #include <stdint.h>
 #include <stdlib.h>
+#include <sys/socket.h>
+#include <sys/time.h>
 #include <unistd.h>
 
 #include <algorithm>
@@ -53,16 +52,15 @@ struct rpchook_t {
 };
 
 static constexpr int kMaxHookFdCount = 102400;
-static rpchook_t *g_rpchook_socket_fd[kMaxHookFdCount] = {};
+static rpchook_t* g_rpchook_socket_fd[kMaxHookFdCount] = {};
 static std::mutex g_hook_fd_mutex;
 
-#define DEFINE_SYS_FN(name)                                                    \
-  static decltype(&::name) g_sys_##name =                                      \
-      (decltype(&::name))dlsym(RTLD_NEXT, #name);                              \
-  static inline decltype(&::name) sys_##name() {                               \
-    if (!g_sys_##name)                                                         \
-      g_sys_##name = (decltype(&::name))dlsym(RTLD_NEXT, #name);               \
-    return g_sys_##name;                                                       \
+#define DEFINE_SYS_FN(name)                                                                     \
+  static decltype(&::name) g_sys_##name = /* NOLINT(bugprone-throwing-static-initialization) */ \
+      (decltype(&::name))dlsym(RTLD_NEXT, #name);                                               \
+  static inline decltype(&::name) sys_##name() {                                                \
+    if (!g_sys_##name) g_sys_##name = (decltype(&::name))dlsym(RTLD_NEXT, #name);               \
+    return g_sys_##name;                                                                        \
   }
 
 DEFINE_SYS_FN(socket)
@@ -82,13 +80,13 @@ DEFINE_SYS_FN(unsetenv)
 DEFINE_SYS_FN(getenv)
 
 // Only use a borrowed entry while holding g_hook_fd_mutex.
-static rpchook_t *get_by_fd_locked(int fd) {
+static rpchook_t* get_by_fd_locked(int fd) {
   return fd >= 0 && fd < kMaxHookFdCount ? g_rpchook_socket_fd[fd] : nullptr;
 }
 
-static bool snapshot_by_fd(int fd, rpchook_t *snapshot) {
+static bool snapshot_by_fd(int fd, rpchook_t* snapshot) {
   std::lock_guard<std::mutex> lock(g_hook_fd_mutex);
-  rpchook_t *entry = get_by_fd_locked(fd);
+  rpchook_t* entry = get_by_fd_locked(fd);
   if (!entry) return false;
   *snapshot = *entry;
   return true;
@@ -102,9 +100,8 @@ static int register_hooked_fd(int fd, int parent_fd = -1) {
     state.read_timeout = parent.read_timeout;
     state.write_timeout = parent.write_timeout;
   }
-  rpchook_t *entry = (fd >= 0 && fd < kMaxHookFdCount)
-                         ? new (std::nothrow) rpchook_t(state)
-                         : nullptr;
+  rpchook_t* entry =
+      (fd >= 0 && fd < kMaxHookFdCount) ? new (std::nothrow) rpchook_t(state) : nullptr;
   if (!entry) {
     sys_close()(fd);
     errno = ENOMEM;
@@ -119,19 +116,17 @@ static int register_hooked_fd(int fd, int parent_fd = -1) {
   return fd;
 }
 
-static inline int timeval_to_ms(const struct timeval &timeout) {
-  if ((timeout.tv_sec == 0 && timeout.tv_usec == 0) ||
-      timeout.tv_sec < 0 || timeout.tv_usec < 0) {
+static inline int timeval_to_ms(const struct timeval& timeout) {
+  if ((timeout.tv_sec == 0 && timeout.tv_usec == 0) || timeout.tv_sec < 0 || timeout.tv_usec < 0) {
     return -1;
   }
   long long sec_ms = static_cast<long long>(timeout.tv_sec);
   if (sec_ms > INT_MAX / 1000) return INT_MAX;
-  long long total =
-      sec_ms * 1000 + (static_cast<long long>(timeout.tv_usec) + 999) / 1000;
+  long long total = sec_ms * 1000 + (static_cast<long long>(timeout.tv_usec) + 999) / 1000;
   return total > INT_MAX ? INT_MAX : static_cast<int>(total);
 }
 
-static inline bool should_bypass_hook(int fd, rpchook_t *snapshot) {
+static inline bool should_bypass_hook(int fd, rpchook_t* snapshot) {
   return !co_is_enable_sys_hook() || !snapshot_by_fd(fd, snapshot) ||
          (snapshot->user_flag & O_NONBLOCK);
 }
@@ -155,12 +150,12 @@ static int get_sock_int(int fd, int opt, int fallback) {
   return getsockopt(fd, SOL_SOCKET, opt, &val, &len) == 0 ? val : fallback;
 }
 
-static bool remaining_timeout_ms(unsigned long long deadline, int *wait_ms) {
+static bool remaining_timeout_ms(unsigned long long deadline, int* wait_ms) {
   unsigned long long now = GetTickMS();
   if (now >= deadline) return false;
   unsigned long long remaining = deadline - now;
-  *wait_ms = remaining > static_cast<unsigned long long>(INT_MAX)
-                 ? INT_MAX : static_cast<int>(remaining);
+  *wait_ms =
+      remaining > static_cast<unsigned long long>(INT_MAX) ? INT_MAX : static_cast<int>(remaining);
   return true;
 }
 
@@ -181,7 +176,10 @@ static ssize_t read_with_retry(int fd, int timeout_ms, bool nonblocking_read_onc
       int poll_ret = wait_for_fd(fd, POLLIN | POLLERR | POLLHUP, wait_ms);
       if (poll_ret < 0) return -1;
       timed_out = (poll_ret == 0);
-      if (timed_out && !nonblocking_read_once) { errno = EAGAIN; return -1; }
+      if (timed_out && !nonblocking_read_once) {
+        errno = EAGAIN;
+        return -1;
+      }
     }
     ssize_t ret = read_once();
     if (ret >= 0 || (errno != EAGAIN && errno != EWOULDBLOCK)) return ret;
@@ -196,21 +194,19 @@ static ssize_t read_with_retry(int fd, int timeout_ms, bool nonblocking_read_onc
 template <typename RecvOnce>
 static ssize_t recv_with_hook(int fd, size_t length, int flags, int timeout_ms,
                               RecvOnce recv_once) {
-  if ((flags & (MSG_WAITALL | MSG_OOB)) ||
-      (length != 0 && get_sock_int(fd, SO_RCVLOWAT, 1) > 1 &&
-       get_sock_int(fd, SO_TYPE, 0) == SOCK_STREAM)) {
+  if ((flags & (MSG_WAITALL | MSG_OOB)) || (length != 0 && get_sock_int(fd, SO_RCVLOWAT, 1) > 1 &&
+                                            get_sock_int(fd, SO_TYPE, 0) == SOCK_STREAM)) {
     errno = EOPNOTSUPP;
     return -1;
   }
-  return read_with_retry(fd, timeout_ms, true,
-                         [&] { return recv_once(flags | MSG_DONTWAIT); });
+  return read_with_retry(fd, timeout_ms, true, [&] { return recv_once(flags | MSG_DONTWAIT); });
 }
 
 template <typename WriteOnce>
-static ssize_t write_with_retry(int fd, const void *buffer, size_t length,
-                                int timeout_ms, WriteOnce write_once) {
+static ssize_t write_with_retry(int fd, const void* buffer, size_t length, int timeout_ms,
+                                WriteOnce write_once) {
   size_t written = 0;
-  ssize_t ret = write_once((const char *)buffer, length);
+  ssize_t ret = write_once((const char*)buffer, length);
   if (ret == 0 || (ret < 0 && errno != EAGAIN && errno != EWOULDBLOCK)) {
     return ret;
   }
@@ -221,7 +217,7 @@ static ssize_t write_with_retry(int fd, const void *buffer, size_t length,
       if (poll_ret == 0) errno = EAGAIN;
       return written > 0 ? static_cast<ssize_t>(written) : -1;
     }
-    ret = write_once((const char *)buffer + written, length - written);
+    ret = write_once((const char*)buffer + written, length - written);
     if (ret <= 0) break;
     written += ret;
   }
@@ -235,13 +231,13 @@ int socket(int domain, int type, int protocol) {
 }
 
 namespace co {
-int co_accept(int fd, struct sockaddr *addr, socklen_t *len) {
+int co_accept(int fd, struct sockaddr* addr, socklen_t* len) {
   int cli = accept(fd, addr, len);
   return cli < 0 ? cli : register_hooked_fd(cli, fd);
 }
-} // namespace co
+}  // namespace co
 
-int connect(int fd, const struct sockaddr *address, socklen_t address_len) {
+int connect(int fd, const struct sockaddr* address, socklen_t address_len) {
   if (!co_is_enable_sys_hook()) return sys_connect()(fd, address, address_len);
   int ret = sys_connect()(fd, address, address_len);
   rpchook_t state{};
@@ -251,7 +247,7 @@ int connect(int fd, const struct sockaddr *address, socklen_t address_len) {
   }
 
   int pollret = 0;
-  for (int i = 0; i < 3; ++i) { // 25s * 3 = 75s
+  for (int i = 0; i < 3; ++i) {  // 25s * 3 = 75s
     pollret = wait_for_fd(fd, POLLOUT | POLLERR | POLLHUP, 25000);
     if (pollret == 1) break;
     if (pollret < 0 && errno != EINTR) return -1;
@@ -264,7 +260,10 @@ int connect(int fd, const struct sockaddr *address, socklen_t address_len) {
   int err = 0;
   socklen_t errlen = sizeof(err);
   if (getsockopt(fd, SOL_SOCKET, SO_ERROR, &err, &errlen) < 0) return -1;
-  if (err != 0) { errno = err; return -1; }
+  if (err != 0) {
+    errno = err;
+    return -1;
+  }
   errno = 0;
   return 0;
 }
@@ -281,73 +280,67 @@ int close(int fd) {
   return sys_close()(fd);
 }
 
-ssize_t read(int fd, void *buf, size_t nbyte) {
+ssize_t read(int fd, void* buf, size_t nbyte) {
   rpchook_t snapshot{};
   if (should_bypass_hook(fd, &snapshot) || nbyte == 0) {
     return sys_read()(fd, buf, nbyte);
   }
   int timeout = timeval_to_ms(snapshot.read_timeout);
   if (get_sock_int(fd, SO_TYPE, 0) == SOCK_STREAM) {
-    return recv_with_hook(fd, nbyte, 0, timeout, [&](int flags) {
-      return sys_recv()(fd, buf, nbyte, flags);
-    });
+    return recv_with_hook(fd, nbyte, 0, timeout,
+                          [&](int flags) { return sys_recv()(fd, buf, nbyte, flags); });
   }
-  return read_with_retry(fd, timeout, false,
-                         [&] { return sys_read()(fd, buf, nbyte); });
+  return read_with_retry(fd, timeout, false, [&] { return sys_read()(fd, buf, nbyte); });
 }
 
-ssize_t write(int fd, const void *buf, size_t nbyte) {
+ssize_t write(int fd, const void* buf, size_t nbyte) {
   rpchook_t snapshot{};
   if (should_bypass_hook(fd, &snapshot)) return sys_write()(fd, buf, nbyte);
   return write_with_retry(fd, buf, nbyte, timeval_to_ms(snapshot.write_timeout),
-                          [&](const char *p, size_t n) { return sys_write()(fd, p, n); });
+                          [&](const char* p, size_t n) { return sys_write()(fd, p, n); });
 }
 
-ssize_t sendto(int socket, const void *message, size_t length, int flags,
-               const struct sockaddr *dest_addr, socklen_t dest_len) {
+ssize_t sendto(int socket, const void* message, size_t length, int flags,
+               const struct sockaddr* dest_addr, socklen_t dest_len) {
   rpchook_t snapshot{};
   if ((flags & MSG_DONTWAIT) || should_bypass_hook(socket, &snapshot)) {
     return sys_sendto()(socket, message, length, flags, dest_addr, dest_len);
   }
   ssize_t ret = sys_sendto()(socket, message, length, flags, dest_addr, dest_len);
   if (ret < 0 && (errno == EAGAIN || errno == EWOULDBLOCK)) {
-    wait_for_fd(socket, POLLOUT | POLLERR | POLLHUP,
-                timeval_to_ms(snapshot.write_timeout));
+    wait_for_fd(socket, POLLOUT | POLLERR | POLLHUP, timeval_to_ms(snapshot.write_timeout));
     ret = sys_sendto()(socket, message, length, flags, dest_addr, dest_len);
   }
   return ret;
 }
 
-ssize_t recvfrom(int socket, void *buffer, size_t length, int flags,
-                 struct sockaddr *address, socklen_t *address_len) {
+ssize_t recvfrom(int socket, void* buffer, size_t length, int flags, struct sockaddr* address,
+                 socklen_t* address_len) {
   rpchook_t snapshot{};
   if (should_bypass_recv_flags(flags) || should_bypass_hook(socket, &snapshot)) {
     return sys_recvfrom()(socket, buffer, length, flags, address, address_len);
   }
-  return recv_with_hook(
-      socket, length, flags, timeval_to_ms(snapshot.read_timeout), [&](int f) {
-        return sys_recvfrom()(socket, buffer, length, f, address, address_len);
-      });
+  return recv_with_hook(socket, length, flags, timeval_to_ms(snapshot.read_timeout), [&](int f) {
+    return sys_recvfrom()(socket, buffer, length, f, address, address_len);
+  });
 }
 
-ssize_t send(int socket, const void *buffer, size_t length, int flags) {
+ssize_t send(int socket, const void* buffer, size_t length, int flags) {
   rpchook_t snapshot{};
   if ((flags & MSG_DONTWAIT) || should_bypass_hook(socket, &snapshot)) {
     return sys_send()(socket, buffer, length, flags);
   }
-  return write_with_retry(
-      socket, buffer, length, timeval_to_ms(snapshot.write_timeout),
-      [&](const char *p, size_t n) { return sys_send()(socket, p, n, flags); });
+  return write_with_retry(socket, buffer, length, timeval_to_ms(snapshot.write_timeout),
+                          [&](const char* p, size_t n) { return sys_send()(socket, p, n, flags); });
 }
 
-ssize_t recv(int socket, void *buffer, size_t length, int flags) {
+ssize_t recv(int socket, void* buffer, size_t length, int flags) {
   rpchook_t snapshot{};
   if (should_bypass_recv_flags(flags) || should_bypass_hook(socket, &snapshot)) {
     return sys_recv()(socket, buffer, length, flags);
   }
-  return recv_with_hook(
-      socket, length, flags, timeval_to_ms(snapshot.read_timeout),
-      [&](int f) { return sys_recv()(socket, buffer, length, f); });
+  return recv_with_hook(socket, length, flags, timeval_to_ms(snapshot.read_timeout),
+                        [&](int f) { return sys_recv()(socket, buffer, length, f); });
 }
 
 int poll(struct pollfd fds[], nfds_t nfds, int timeout) {
@@ -357,8 +350,7 @@ int poll(struct pollfd fds[], nfds_t nfds, int timeout) {
   return co::detail::PollWait(fds, nfds, timeout, sys_poll());
 }
 
-int setsockopt(int fd, int level, int option_name, const void *option_value,
-               socklen_t option_len) {
+int setsockopt(int fd, int level, int option_name, const void* option_value, socklen_t option_len) {
   if (!co_is_enable_sys_hook()) {
     return sys_setsockopt()(fd, level, option_name, option_value, option_len);
   }
@@ -366,26 +358,27 @@ int setsockopt(int fd, int level, int option_name, const void *option_value,
   std::lock_guard<std::mutex> lock(g_hook_fd_mutex);
   int ret = sys_setsockopt()(fd, level, option_name, option_value, option_len);
   if (ret != 0) return ret;
-  rpchook_t *lp = get_by_fd_locked(fd);
-  if (lp && level == SOL_SOCKET && option_value &&
-      option_len >= sizeof(struct timeval) &&
+  rpchook_t* lp = get_by_fd_locked(fd);
+  if (lp && level == SOL_SOCKET && option_value && option_len >= sizeof(struct timeval) &&
       (option_name == SO_RCVTIMEO || option_name == SO_SNDTIMEO)) {
-    std::memcpy(
-        option_name == SO_RCVTIMEO ? &lp->read_timeout : &lp->write_timeout,
-        option_value, sizeof(struct timeval));
+    std::memcpy(option_name == SO_RCVTIMEO ? &lp->read_timeout : &lp->write_timeout, option_value,
+                sizeof(struct timeval));
   }
   return ret;
 }
 
 int fcntl(int fildes, int cmd, ...) {
-  if (fildes < 0) { errno = EBADF; return -1; }
+  if (fildes < 0) {
+    errno = EBADF;
+    return -1;
+  }
   va_list arg_list;
   va_start(arg_list, cmd);
   int ret = -1;
   switch (cmd) {
     case F_GETFL: {
       std::lock_guard<std::mutex> lock(g_hook_fd_mutex);
-      rpchook_t *hook = get_by_fd_locked(fildes);
+      rpchook_t* hook = get_by_fd_locked(fildes);
       ret = sys_fcntl()(fildes, F_GETFL);
       if (ret >= 0 && hook && !(hook->user_flag & O_NONBLOCK)) ret &= ~O_NONBLOCK;
       break;
@@ -393,7 +386,7 @@ int fcntl(int fildes, int cmd, ...) {
     case F_SETFL: {
       int param = va_arg(arg_list, int);
       std::lock_guard<std::mutex> lock(g_hook_fd_mutex);
-      rpchook_t *hook = get_by_fd_locked(fildes);
+      rpchook_t* hook = get_by_fd_locked(fildes);
       int flag = (co_is_enable_sys_hook() && hook) ? (param | O_NONBLOCK) : param;
       ret = sys_fcntl()(fildes, F_SETFL, flag);
       if (ret == 0 && hook) hook->user_flag = param;
@@ -436,8 +429,11 @@ int fcntl(int fildes, int cmd, ...) {
 #ifdef F_ADD_SEALS
     case F_ADD_SEALS:
 #endif
-      ret = sys_fcntl()(fildes, cmd, va_arg(arg_list, int));
+    {
+      int arg = va_arg(arg_list, int);
+      ret = sys_fcntl()(fildes, cmd, arg);
       break;
+    }
     case F_GETLK:
     case F_SETLK:
     case F_SETLKW:
@@ -450,8 +446,11 @@ int fcntl(int fildes, int cmd, ...) {
 #ifdef F_OFD_SETLKW
     case F_OFD_SETLKW:
 #endif
-      ret = sys_fcntl()(fildes, cmd, va_arg(arg_list, struct flock *));
+    {
+      struct flock* arg = va_arg(arg_list, struct flock*);
+      ret = sys_fcntl()(fildes, cmd, arg);
       break;
+    }
 #if defined(F_GETOWN_EX) || defined(F_SETOWN_EX)
 #ifdef F_GETOWN_EX
     case F_GETOWN_EX:
@@ -459,11 +458,11 @@ int fcntl(int fildes, int cmd, ...) {
 #ifdef F_SETOWN_EX
     case F_SETOWN_EX:
 #endif
-      ret = sys_fcntl()(fildes, cmd, va_arg(arg_list, struct f_owner_ex *));
+      ret = sys_fcntl()(fildes, cmd, va_arg(arg_list, struct f_owner_ex*));
       break;
 #endif
-#if defined(F_GET_RW_HINT) || defined(F_SET_RW_HINT) ||                        \
-    defined(F_GET_FILE_RW_HINT) || defined(F_SET_FILE_RW_HINT)
+#if defined(F_GET_RW_HINT) || defined(F_SET_RW_HINT) || defined(F_GET_FILE_RW_HINT) || \
+    defined(F_SET_FILE_RW_HINT)
 #ifdef F_GET_RW_HINT
     case F_GET_RW_HINT:
 #endif
@@ -476,7 +475,7 @@ int fcntl(int fildes, int cmd, ...) {
 #ifdef F_SET_FILE_RW_HINT
     case F_SET_FILE_RW_HINT:
 #endif
-      ret = sys_fcntl()(fildes, cmd, va_arg(arg_list, uint64_t *));
+      ret = sys_fcntl()(fildes, cmd, va_arg(arg_list, uint64_t*));
       break;
 #endif
     default:
@@ -488,12 +487,12 @@ int fcntl(int fildes, int cmd, ...) {
 }
 
 using CoSysEnvs = std::vector<std::optional<std::string>>;
-static std::vector<std::string> *g_co_env_names = nullptr;
+static std::vector<std::string>* g_co_env_names = nullptr;
 
 namespace co {
-void co_cleanup_sys_envs(void *envs) { delete static_cast<CoSysEnvs *>(envs); }
+void co_cleanup_sys_envs(void* envs) { delete static_cast<CoSysEnvs*>(envs); }
 
-void co_set_env_list(const char *name[], size_t cnt) {
+void co_set_env_list(const char* name[], size_t cnt) {
   if (g_co_env_names || !name || cnt == 0) return;
   try {
     std::vector<std::string> names;
@@ -505,75 +504,77 @@ void co_set_env_list(const char *name[], size_t cnt) {
     std::sort(names.begin(), names.end());
     names.erase(std::unique(names.begin(), names.end()), names.end());
     g_co_env_names = new std::vector<std::string>(std::move(names));
-  } catch (const std::bad_alloc &) {
+  } catch (const std::bad_alloc&) {
+    return;
   }
 }
-} // namespace co
+}  // namespace co
 
-static inline bool is_null_ptr(const char *p) {
-  const char *volatile v = p;
+static inline bool is_null_ptr(const char* p) {
+  const char* volatile v = p;
   return v == nullptr;
 }
 
-static std::ptrdiff_t managed_env_index(const char *name, Coroutine **self_out) {
-  if (!co_is_enable_sys_hook() || !g_co_env_names || is_null_ptr(name) ||
-      !name[0]) {
+static std::ptrdiff_t managed_env_index(const char* name, Coroutine** self_out) {
+  if (!co_is_enable_sys_hook() || !g_co_env_names || is_null_ptr(name) || !name[0]) {
     return -1;
   }
-  auto it =
-      std::lower_bound(g_co_env_names->begin(), g_co_env_names->end(), name);
+  auto it = std::lower_bound(g_co_env_names->begin(), g_co_env_names->end(), name);
   if (it == g_co_env_names->end() || *it != name) return -1;
   *self_out = co_self();
   return *self_out ? (it - g_co_env_names->begin()) : -1;
 }
 
-int setenv(const char *n, const char *value, int overwrite) {
-  Coroutine *self = nullptr;
+int setenv(const char* n, const char* value, int overwrite) {
+  Coroutine* self = nullptr;
   std::ptrdiff_t idx = managed_env_index(n, &self);
   if (idx < 0) return sys_setenv()(n, value, overwrite);
-  if (is_null_ptr(value)) { errno = EINVAL; return -1; }
-  void *&envs = co::detail::CoroutineEnvs(*self);
+  if (is_null_ptr(value)) {
+    errno = EINVAL;
+    return -1;
+  }
+  void*& envs = co::detail::CoroutineEnvs(*self);
   try {
     if (!envs) envs = new CoSysEnvs(g_co_env_names->size());
-    auto &slot = (*static_cast<CoSysEnvs *>(envs))[idx];
+    auto& slot = (*static_cast<CoSysEnvs*>(envs))[idx];
     if (overwrite || !slot.has_value()) slot = value;
     return 0;
-  } catch (const std::bad_alloc &) {
+  } catch (const std::bad_alloc&) {
     errno = ENOMEM;
     return -1;
   }
 }
 
-int unsetenv(const char *n) {
-  Coroutine *self = nullptr;
+int unsetenv(const char* n) {
+  Coroutine* self = nullptr;
   std::ptrdiff_t idx = managed_env_index(n, &self);
   if (idx < 0) return sys_unsetenv()(n);
-  if (void *envs = co::detail::CoroutineEnvs(*self)) {
-    (*static_cast<CoSysEnvs *>(envs))[idx].reset();
+  if (void* envs = co::detail::CoroutineEnvs(*self)) {
+    (*static_cast<CoSysEnvs*>(envs))[idx].reset();
   }
   return 0;
 }
 
-char *getenv(const char *n) {
+char* getenv(const char* n) {
   if (is_null_ptr(n)) return nullptr;
-  Coroutine *self = nullptr;
+  Coroutine* self = nullptr;
   std::ptrdiff_t idx = managed_env_index(n, &self);
   if (idx < 0) return sys_getenv()(n);
-  void *envs = co::detail::CoroutineEnvs(*self);
+  void* envs = co::detail::CoroutineEnvs(*self);
   if (!envs) return nullptr;
-  auto &slot = (*static_cast<CoSysEnvs *>(envs))[idx];
+  auto& slot = (*static_cast<CoSysEnvs*>(envs))[idx];
   return slot.has_value() ? slot->data() : nullptr;
 }
 
 extern "C" {
-int __poll(struct pollfd fds[], nfds_t nfds, int timeout) {
+int __poll(struct pollfd fds[], nfds_t nfds, int timeout) {  // NOLINT(bugprone-reserved-identifier)
   return poll(fds, nfds, timeout);
 }
 }
 
 namespace co {
-void co_enable_hook_sys() // 这函数必须在这里,否则本文件会被忽略！！！
+void co_enable_hook_sys()  // 这函数必须在这里,否则本文件会被忽略！！！
 {
-  if (Coroutine *co = co_self()) co->EnableHook();
+  if (Coroutine* co = co_self()) co->EnableHook();
 }
-} // namespace co
+}  // namespace co

@@ -18,31 +18,33 @@ available.
 */
 
 #pragma once
-#include <memory>
 #include <poll.h>
+
+#include <memory>
 
 namespace co {
 // Events use poll masks. Native event layout and registration storage stay private.
 struct IoEvent {
   short events{0};
-  void *data{nullptr};
+  void* data{nullptr};
 };
 class EpollCtx {
-public:
+ public:
   static constexpr int MAX_EVENTS = 1024 * 10;
   EpollCtx();
   ~EpollCtx();
   int wait(int timeout_ms = 1);
-  int add(int fd, const IoEvent *event);
+  int add(int fd, const IoEvent* event);
   int del(int fd);
-  void *watchAttach(int fd, void *data);
-  int watchUpdate(void *handle, short events);
-  void watchDetach(void *handle) noexcept;
+  void* watchAttach(int fd, void* data);
+  int watchUpdate(void* handle, short events);
+  void watchDetach(void* handle) noexcept;
   IoEvent event(int index) const;
   int fd() const;
-private:
+
+ private:
   struct Impl;
   std::unique_ptr<Impl> impl_;
 };
-EpollCtx *co_get_epoll_ct();
-} // namespace co
+EpollCtx* co_get_epoll_ct();
+}  // namespace co

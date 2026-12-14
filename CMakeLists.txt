@@ -1,4 +1,4 @@
-cmake_minimum_required(VERSION 3.10)
+cmake_minimum_required(VERSION 3.13)
 project(libco LANGUAGES C CXX ASM)
 
 set(CMAKE_MACOSX_RPATH 0)
@@ -7,13 +7,62 @@ set(LIBCO_VERSION 0.5)
 set(CMAKE_CXX_STANDARD 17)
 set(CMAKE_CXX_STANDARD_REQUIRED ON)
 set(CMAKE_CXX_EXTENSIONS OFF)
+set(CMAKE_EXPORT_COMPILE_COMMANDS ON)
+
+option(LIBCO_WERROR "Treat compiler warnings as errors on project targets" ON)
+set(LIBCO_SANITIZER "none" CACHE STRING
+        "Sanitizer mode: none, asan, ubsan, asan_ubsan, tsan")
+set_property(CACHE LIBCO_SANITIZER PROPERTY STRINGS
+        none asan ubsan asan_ubsan tsan)
+
+if(NOT LIBCO_SANITIZER STREQUAL "none")
+    if(NOT CMAKE_CXX_COMPILER_ID MATCHES "Clang|GNU")
+        message(FATAL_ERROR
+                "LIBCO_SANITIZER=${LIBCO_SANITIZER} requires Clang or GCC.")
+    endif()
+    if(LIBCO_SANITIZER STREQUAL "asan")
+        set(LIBCO_SANITIZER_FLAGS -fsanitize=address -fno-omit-frame-pointer)
+    elseif(LIBCO_SANITIZER STREQUAL "ubsan")
+        set(LIBCO_SANITIZER_FLAGS -fsanitize=undefined -fno-sanitize-recover=all -fno-omit-frame-pointer)
+    elseif(LIBCO_SANITIZER STREQUAL "asan_ubsan")
+        set(LIBCO_SANITIZER_FLAGS -fsanitize=address,undefined -fno-sanitize-recover=all -fno-omit-frame-pointer)
+    elseif(LIBCO_SANITIZER STREQUAL "tsan")
+        set(LIBCO_SANITIZER_FLAGS -fsanitize=thread -fno-omit-frame-pointer)
+    else()
+        message(FATAL_ERROR
+                "Unsupported LIBCO_SANITIZER='${LIBCO_SANITIZER}'. "
+                "Expected one of: none, asan, ubsan, asan_ubsan, tsan.")
+    endif()
+    foreach(san_flag IN LISTS LIBCO_SANITIZER_FLAGS)
+        add_compile_options($<$<COMPILE_LANGUAGE:C,CXX>:${san_flag}>)
+    endforeach()
+    add_link_options(${LIBCO_SANITIZER_FLAGS})
+endif()
+
+add_library(libco_warnings INTERFACE)
+if(CMAKE_CXX_COMPILER_ID MATCHES "Clang|GNU")
+    target_compile_options(libco_warnings INTERFACE
+            $<$<COMPILE_LANGUAGE:C,CXX>:-Wall>
+            $<$<COMPILE_LANGUAGE:C,CXX>:-Wextra>
+            $<$<COMPILE_LANGUAGE:C,CXX>:-Wpedantic>
+            $<$<COMPILE_LANGUAGE:C,CXX>:-Wshadow>
+            $<$<COMPILE_LANGUAGE:CXX>:-Wnon-virtual-dtor>
+            $<$<COMPILE_LANGUAGE:CXX>:-Woverloaded-virtual>
+            $<$<COMPILE_LANGUAGE:C,CXX>:-Wformat=2>
+            $<$<COMPILE_LANGUAGE:C,CXX>:-Wimplicit-fallthrough>
+            $<$<COMPILE_LANGUAGE:C,CXX>:-Wnull-dereference>
+            $<$<COMPILE_LANGUAGE:C,CXX>:-Wundef>
+    )
+    if(LIBCO_WERROR)
+        target_compile_options(libco_warnings INTERFACE
+                $<$<COMPILE_LANGUAGE:C,CXX>:-Werror>)
+    endif()
+endif()
 
 set(LIBCO_COMMON_COMPILE_OPTIONS
         -g
         -fno-strict-aliasing
         -O2
-        -Wall
-        -Werror
         -pipe
         -fPIC)
 
@@ -70,6 +119,7 @@ foreach(LIBCO_TARGET colib_static colib_shared)
     target_compile_definitions(${LIBCO_TARGET}
             PUBLIC ${LIBCO_PUBLIC_COMPILE_DEFINITIONS}
             PRIVATE ${LIBCO_PRIVATE_COMPILE_DEFINITIONS})
+    target_link_libraries(${LIBCO_TARGET} PRIVATE libco_warnings)
     set_target_properties(${LIBCO_TARGET} PROPERTIES
             OUTPUT_NAME colib
             CLEAN_DIRECT_OUTPUT 1)
@@ -83,7 +133,7 @@ macro(add_example_target EXAMPLE_TARGET)
     add_executable("${EXAMPLE_TARGET}" "example/${EXAMPLE_TARGET}.cpp")
     target_compile_options("${EXAMPLE_TARGET}" PRIVATE ${LIBCO_COMMON_COMPILE_OPTIONS})
     target_compile_definitions("${EXAMPLE_TARGET}" PRIVATE ${LIBCO_PRIVATE_COMPILE_DEFINITIONS})
-    target_link_libraries("${EXAMPLE_TARGET}" colib_static ${LIBCO_PLATFORM_LIBS})
+    target_link_libraries("${EXAMPLE_TARGET}" PRIVATE colib_static ${LIBCO_PLATFORM_LIBS} libco_warnings)
 endmacro()
 
 add_example_target(example_cond)
@@ -99,7 +149,7 @@ macro(add_libco_test TEST_TARGET)
     add_executable("${TEST_TARGET}" "test/${TEST_TARGET}.cpp")
     target_compile_options("${TEST_TARGET}" PRIVATE ${LIBCO_COMMON_COMPILE_OPTIONS})
     target_compile_definitions("${TEST_TARGET}" PRIVATE ${LIBCO_PRIVATE_COMPILE_DEFINITIONS})
-    target_link_libraries("${TEST_TARGET}" colib_static ${LIBCO_PLATFORM_LIBS})
+    target_link_libraries("${TEST_TARGET}" PRIVATE colib_static ${LIBCO_PLATFORM_LIBS} libco_warnings)
     add_test(NAME "${TEST_TARGET}" COMMAND "${TEST_TARGET}")
 endmacro()
 
@@ -111,3 +161,14 @@ add_libco_test(test_public_api)
 add_libco_test(test_runtime_boundaries)
 add_libco_test(test_io_backend)
 add_libco_test(test_connect)
+
+if(CMAKE_CURRENT_SOURCE_DIR STREQUAL CMAKE_SOURCE_DIR
+        AND EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/test/lint_self_test.sh")
+    find_program(BASH_EXECUTABLE bash)
+    if(NOT BASH_EXECUTABLE)
+        message(FATAL_ERROR "bash is required to run lint_self_test")
+    endif()
+    add_test(NAME lint_self_test
+            COMMAND "${BASH_EXECUTABLE}"
+                    "${CMAKE_CURRENT_SOURCE_DIR}/test/lint_self_test.sh")
+endif()

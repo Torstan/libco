@@ -1,18 +1,19 @@
-#include "co_routine.h"
-
-#include <cmath>
 #include <fcntl.h>
 #include <poll.h>
 #include <stdio.h>
 #include <sys/socket.h>
 #include <unistd.h>
 
+#include <cmath>
+
+#include "co_routine.h"
+
 using namespace co;
 
 static bool done = false;
 static int failures = 0;
 
-static void expect(bool condition, const char *message) {
+static void expect(bool condition, const char* message) {
   if (!condition) {
     fprintf(stderr, "FAIL: %s\n", message);
     ++failures;
@@ -100,7 +101,7 @@ static void test_fd_watcher_and_fp_context() {
   // Verify callee-saved FP registers survive context switches too.
   double fp1 = 1.25, fp2 = 2.5, fp3 = 3.75, fp4 = 4.125;
 
-  Coroutine *reader = co_create([&]() {
+  Coroutine* reader = co_create([&]() {
     char buf[16];
     for (int i = 0; i < 3; ++i) {
       short rev = 0;
@@ -121,14 +122,15 @@ static void test_fd_watcher_and_fp_context() {
     reader_done = true;
   });
 
-  Coroutine *driver = co_create([&]() {
+  Coroutine* driver = co_create([&]() {
     double local_fp = fp1 * fp2 + fp3 * fp4;
     for (int i = 0; i < 3; ++i) {
       char ch = static_cast<char>('a' + i);
       expect(::write(fds[1], &ch, 1) == 1, "peer write should succeed");
       co_poll(nullptr, 0, 5);
     }
-    // Wait until reader finishes its 3 rounds and timeout, then test concurrent waitWrite + cancelRead.
+    // Wait until reader finishes its 3 rounds and timeout, then test concurrent waitWrite +
+    // cancelRead.
     co_poll(nullptr, 0, 25);
     short wrev = 0;
     int wr = watcher.waitWrite(fds[0], 1000, &wrev);
@@ -177,7 +179,7 @@ static void test_fd_watcher_and_fp_context() {
   fcntl(fds3[0], F_SETFL, fcntl(fds3[0], F_GETFL, 0) | O_NONBLOCK);
   auto ephemeral = std::make_unique<FdWatcher>();
   bool destroyed_waiter_done = false;
-  Coroutine *destroyed_waiter = co_create([&]() {
+  Coroutine* destroyed_waiter = co_create([&]() {
     short drev = 0;
     int dr = ephemeral->waitRead(fds3[0], 5000, &drev);
     expect(dr == 1 && (drev & POLLHUP) != 0,
@@ -205,10 +207,10 @@ static void test_duplicate_poll_entries() {
   done = true;
 }
 
-static int loop(void *) { return done ? -1 : 0; }
+static int loop(void*) { return done ? -1 : 0; }
 
 int main() {
-  Coroutine *co = co_create(test_duplicate_poll_entries);
+  Coroutine* co = co_create(test_duplicate_poll_entries);
   co_resume(co);
   co_eventloop(loop, nullptr);
   co_free(co);

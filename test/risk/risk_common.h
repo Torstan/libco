@@ -14,13 +14,14 @@
 #include <time.h>
 #include <unistd.h>
 
+#include <cstdint>
 #include <functional>
 #include <string>
 #include <vector>
 
 namespace risk {
 
-enum class Status {
+enum class Status : std::uint8_t {
   kPassed,
   kConfirmed,
   kNotReproduced,

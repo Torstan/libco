@@ -17,12 +17,14 @@ available.
 * limitations under the License.
 */
 
-#include "co_cond.h"
-#include "co_routine.h"
-#include <queue>
 #include <stdio.h>
 #include <stdlib.h>
 #include <unistd.h>
+
+#include <queue>
+
+#include "co_cond.h"
+#include "co_routine.h"
 using namespace std;
 using namespace co;
 struct stTask_t {
@@ -30,14 +32,14 @@ struct stTask_t {
 };
 struct stEnv_t {
   CoCond cond;
-  queue<stTask_t *> task_queue;
+  queue<stTask_t*> task_queue;
 };
-void *Producer(void *args) {
+void* Producer(void* args) {
   co_enable_hook_sys();
-  stEnv_t *env = (stEnv_t *)args;
+  stEnv_t* env = (stEnv_t*)args;
   int id = 0;
   while (true) {
-    stTask_t *task = (stTask_t *)calloc(1, sizeof(stTask_t));
+    stTask_t* task = (stTask_t*)calloc(1, sizeof(stTask_t));
     task->id = id++;
     env->task_queue.push(task);
     printf("%s:%d produce task %d\n", __func__, __LINE__, task->id);
@@ -46,15 +48,15 @@ void *Producer(void *args) {
   }
   return nullptr;
 }
-void *Consumer(void *args) {
+void* Consumer(void* args) {
   co_enable_hook_sys();
-  stEnv_t *env = (stEnv_t *)args;
+  stEnv_t* env = (stEnv_t*)args;
   while (true) {
     if (env->task_queue.empty()) {
       env->cond.Timedwait(-1);
       continue;
     }
-    stTask_t *task = env->task_queue.front();
+    stTask_t* task = env->task_queue.front();
     env->task_queue.pop();
     printf("%s:%d consume task %d\n", __func__, __LINE__, task->id);
     free(task);
@@ -62,16 +64,12 @@ void *Consumer(void *args) {
   return nullptr;
 }
 int main() {
-  stEnv_t *env = new stEnv_t;
+  stEnv_t* env = new stEnv_t;
 
-  Coroutine *consumer_routine = co_create([env]() {
-    Consumer(env);
-  });
+  Coroutine* consumer_routine = co_create([env]() { Consumer(env); });
   co_resume(consumer_routine);
 
-  Coroutine *producer_routine = co_create([env]() {
-    Producer(env);
-  });
+  Coroutine* producer_routine = co_create([env]() { Producer(env); });
   co_resume(producer_routine);
 
   co_eventloop(nullptr, nullptr);

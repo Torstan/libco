@@ -35,9 +35,54 @@ ifeq ($(USE_UCONTEXT),0)
 COLIB_OBJS += internal/coctx_swap.o internal/coctx.o
 endif
 
+ASAN_OPTIONS ?= halt_on_error=1:abort_on_error=0:detect_stack_use_after_return=0
+UBSAN_OPTIONS ?= print_stacktrace=1:halt_on_error=1
+TSAN_OPTIONS ?= halt_on_error=1:abort_on_error=0
+
 all: colib examples tests
 
-.PHONY: all colib examples tests check risk-check risk-diagnose clean dist
+.PHONY: all colib examples tests check risk-check risk-diagnose clean dist \
+	configure build format lint test \
+	build-asan test-asan build-ubsan test-ubsan build-tsan test-tsan test-sanitizers
+
+configure:
+	cmake -S . -B build -DCMAKE_BUILD_TYPE=RelWithDebInfo -DCMAKE_EXPORT_COMPILE_COMMANDS=ON
+
+build: configure
+	cmake --build build -j
+
+format:
+	bash scripts/lint.sh format
+
+lint: build
+	bash scripts/lint.sh all build
+
+test: build
+	cd build && ctest --output-on-failure
+	bash scripts/lint.sh all build
+
+build-asan:
+	cmake -S . -B build-asan -DCMAKE_BUILD_TYPE=RelWithDebInfo -DLIBCO_SANITIZER=asan
+	cmake --build build-asan -j
+
+test-asan: build-asan
+	cd build-asan && ASAN_OPTIONS="$(ASAN_OPTIONS)" ctest --output-on-failure
+
+build-ubsan:
+	cmake -S . -B build-ubsan -DCMAKE_BUILD_TYPE=RelWithDebInfo -DLIBCO_SANITIZER=ubsan
+	cmake --build build-ubsan -j
+
+test-ubsan: build-ubsan
+	cd build-ubsan && UBSAN_OPTIONS="$(UBSAN_OPTIONS)" ctest --output-on-failure
+
+build-tsan:
+	cmake -S . -B build-tsan -DCMAKE_BUILD_TYPE=RelWithDebInfo -DLIBCO_SANITIZER=tsan
+	cmake --build build-tsan -j
+
+test-tsan: build-tsan
+	cd build-tsan && TSAN_OPTIONS="$(TSAN_OPTIONS)" ctest --output-on-failure
+
+test-sanitizers: test-asan test-ubsan test-tsan
 
 examples: libcolib.a
 	$(MAKE) -C example
@@ -70,6 +115,7 @@ libco-$(version).src.tar.gz:
 
 clean:
 	$(CLEAN) *.o internal/*.o
-	rm -fr MANIFEST lib solib libco-$(version).src.tar.gz libco-$(version)
+	rm -fr MANIFEST lib solib libco-$(version).src.tar.gz libco-$(version) \
+		build build-asan build-ubsan build-asan-ubsan build-tsan
 	$(MAKE) -C example clean
 	$(MAKE) -C test clean

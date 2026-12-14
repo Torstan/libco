@@ -22,26 +22,26 @@ available.
 
 namespace co {
 
-typedef int (*coctx_func_t)(void *s, void *s2);
+typedef int (*coctx_func_t)(void* s, void* s2);
 struct coctx_param_t {
-  const void *s1;
-  const void *s2;
+  const void* s1;
+  const void* s2;
 };
 
 struct coctx_t {
 #if defined(__i386__)
-  void *regs[8];
+  void* regs[8];
 #elif defined(__aarch64__)
   // x19-x30 (12), sp (1), pad (1), d8-d15 (8)
-  void *regs[22];
+  void* regs[22];
 #else
-  void *regs[14];
+  void* regs[14];
 #endif
   size_t ss_size;
-  char *ss_sp;
+  char* ss_sp;
 };
 
-int coctx_init(coctx_t *ctx);
-int coctx_make(coctx_t *ctx, coctx_func_t func, const void *s, const void *s1);
+int coctx_init(coctx_t* ctx);
+int coctx_make(coctx_t* ctx, coctx_func_t func, const void* s, const void* s1);
 
-} // namespace co
+}  // namespace co

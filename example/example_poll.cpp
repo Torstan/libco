@@ -17,23 +17,23 @@ available.
 * limitations under the License.
 */
 
-#include "co_routine.h"
-
-#include <stack>
-#include <stdint.h>
-#include <stdio.h>
-#include <stdlib.h>
-#include <sys/time.h>
-
 #include <arpa/inet.h>
 #include <errno.h>
 #include <fcntl.h>
 #include <netinet/in.h>
-#include <set>
+#include <stdint.h>
+#include <stdio.h>
+#include <stdlib.h>
 #include <sys/socket.h>
+#include <sys/time.h>
 #include <sys/un.h>
 #include <unistd.h>
+
+#include <set>
+#include <stack>
 #include <vector>
+
+#include "co_routine.h"
 
 #ifdef __FreeBSD__
 #include <cstring>
@@ -43,7 +43,7 @@ using namespace std;
 using namespace co;
 
 struct task_t {
-  Coroutine *co;
+  Coroutine* co;
   int fd;
   struct sockaddr_in addr;
 };
@@ -58,14 +58,13 @@ static int SetNonBlock(int iSock) {
   return ret;
 }
 
-static void SetAddr(const char *pszIP, const unsigned short shPort,
-                    struct sockaddr_in &addr) {
-  bzero(&addr, sizeof(addr));
+static void SetAddr(const char* pszIP, const unsigned short shPort, struct sockaddr_in& addr) {
+  memset(&addr, 0, sizeof(addr));
   addr.sin_family = AF_INET;
   addr.sin_port = htons(shPort);
   int nIP = 0;
-  if (!pszIP || '\0' == *pszIP || 0 == strcmp(pszIP, "0") ||
-      0 == strcmp(pszIP, "0.0.0.0") || 0 == strcmp(pszIP, "*")) {
+  if (!pszIP || '\0' == *pszIP || 0 == strcmp(pszIP, "0") || 0 == strcmp(pszIP, "0.0.0.0") ||
+      0 == strcmp(pszIP, "*")) {
     nIP = htonl(INADDR_ANY);
   } else {
     nIP = inet_addr(pszIP);
@@ -73,19 +72,18 @@ static void SetAddr(const char *pszIP, const unsigned short shPort,
   addr.sin_addr.s_addr = nIP;
 }
 
-static int CreateTcpSocket(const unsigned short shPort = 0,
-                           const char *pszIP = "*", bool bReuse = false) {
+static int CreateTcpSocket(const unsigned short shPort = 0, const char* pszIP = "*",
+                           bool bReuse = false) {
   int fd = socket(AF_INET, SOCK_STREAM, IPPROTO_TCP);
   if (fd >= 0) {
     if (shPort != 0) {
       if (bReuse) {
         int nReuseAddr = 1;
-        setsockopt(fd, SOL_SOCKET, SO_REUSEADDR, &nReuseAddr,
-                   sizeof(nReuseAddr));
+        setsockopt(fd, SOL_SOCKET, SO_REUSEADDR, &nReuseAddr, sizeof(nReuseAddr));
       }
       struct sockaddr_in addr;
       SetAddr(pszIP, shPort, addr);
-      int ret = ::bind(fd, (struct sockaddr *)&addr, sizeof(addr));
+      int ret = ::bind(fd, (struct sockaddr*)&addr, sizeof(addr));
       if (ret != 0) {
         close(fd);
         return -1;
@@ -95,21 +93,23 @@ static int CreateTcpSocket(const unsigned short shPort = 0,
   return fd;
 }
 
-static void *poll_routine(void *arg) {
+static void* poll_routine(void* arg) {
   co_enable_hook_sys();
 
-  vector<task_t> &v = *(vector<task_t> *)arg;
+  vector<task_t>& v = *(vector<task_t>*)arg;
   for (size_t i = 0; i < v.size(); i++) {
     int fd = CreateTcpSocket();
-    SetNonBlock(fd);
     v[i].fd = fd;
+    if (fd < 0) {
+      continue;
+    }
+    SetNonBlock(fd);
 
-    int ret = connect(fd, (struct sockaddr *)&v[i].addr, sizeof(v[i].addr));
-    printf("co %p connect i %ld ret %d errno %d (%s)\n", co_self(), i, ret,
+    int ret = connect(fd, (struct sockaddr*)&v[i].addr, sizeof(v[i].addr));
+    printf("co %p connect i %ld ret %d errno %d (%s)\n", static_cast<void*>(co_self()), i, ret,
            errno, strerror(errno));
   }
-  struct pollfd *pf =
-      (struct pollfd *)calloc(1, sizeof(struct pollfd) * v.size());
+  struct pollfd* pf = (struct pollfd*)calloc(1, sizeof(struct pollfd) * v.size());
 
   for (size_t i = 0; i < v.size(); i++) {
     pf[i].fd = v[i].fd;
@@ -119,12 +119,13 @@ static void *poll_routine(void *arg) {
   size_t iWaitCnt = v.size();
   for (;;) {
     int ret = poll(pf, iWaitCnt, 1000);
-    printf("co %p poll wait %ld ret %d\n", co_self(), iWaitCnt, ret);
+    printf("co %p poll wait %ld ret %d\n", static_cast<void*>(co_self()), iWaitCnt, ret);
     for (int i = 0; i < (int)iWaitCnt; i++) {
       if (pf[i].revents != 0) {
-        printf("co %p fire fd %d revents 0x%X POLLOUT 0x%X POLLERR 0x%X POLLHUP "
-               "0x%X\n",
-               co_self(), pf[i].fd, pf[i].revents, POLLOUT, POLLERR, POLLHUP);
+        printf(
+            "co %p fire fd %d revents 0x%X POLLOUT 0x%X POLLERR 0x%X POLLHUP "
+            "0x%X\n",
+            static_cast<void*>(co_self()), pf[i].fd, pf[i].revents, POLLOUT, POLLERR, POLLHUP);
         setRaiseFds.insert(pf[i].fd);
       }
     }
@@ -145,24 +146,26 @@ static void *poll_routine(void *arg) {
     }
   }
   for (size_t i = 0; i < v.size(); i++) {
-    close(v[i].fd);
-    v[i].fd = -1;
+    if (v[i].fd >= 0) {
+      close(v[i].fd);
+      v[i].fd = -1;
+    }
   }
 
   free(pf);
-  printf("co %p task cnt %ld fire %ld\n", co_self(), v.size(),
+  printf("co %p task cnt %ld fire %ld\n", static_cast<void*>(co_self()), v.size(),
          setRaiseFds.size());
-  return 0;
+  return nullptr;
 }
-int main(int argc, char *argv[]) {
+int main(int argc, char* argv[]) {
   if (argc < 3 || (argc % 2) != 1) {
     printf("Usage: %s [IP PORT]...\n", argv[0]);
     return -1;
   }
   vector<task_t> v;
   for (int i = 1; i < argc; i += 2) {
-    task_t task = {0};
-    SetAddr(argv[i], atoi(argv[i + 1]), task.addr);
+    task_t task = {};
+    SetAddr(argv[i], static_cast<unsigned short>(strtol(argv[i + 1], nullptr, 10)), task.addr);
     v.push_back(task);
   }
 
@@ -173,18 +176,17 @@ int main(int argc, char *argv[]) {
   printf("--------------------- routine -------------------\n");
 
   for (int i = 0; i < 10; i++) {
-    
-    vector<task_t> *v2 = new vector<task_t>();
-    *v2 = v;
-    Coroutine *co = co_create([v2]() {
-      poll_routine(v2);
-      delete v2;
+    vector<task_t>* co_tasks = new vector<task_t>();
+    *co_tasks = v;
+    Coroutine* co = co_create([co_tasks]() {
+      poll_routine(co_tasks);
+      delete co_tasks;
     });
     printf("routine i %d\n", i);
     co_resume(co);
   }
 
-  co_eventloop(0, 0);
+  co_eventloop(nullptr, nullptr);
 
   return 0;
 }

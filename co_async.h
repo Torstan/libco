@@ -1,9 +1,10 @@
 #pragma once
 
+#include <memory>
+#include <type_traits>
+
 #include "co_future.h"
 #include "task.h"
-#include <type_traits>
-#include <memory>
 
 namespace co {
 
@@ -17,22 +18,22 @@ namespace co {
 ///   Future<int> f = async([]() { return 42; });
 ///   int val = f.get();  // blocks (yields) until the task completes
 
-template <typename Func,
-          typename T = std::invoke_result_t<std::decay_t<Func>>,
+template <typename Func, typename T = std::invoke_result_t<std::decay_t<Func>>,
           std::enable_if_t<!std::is_void_v<T>, int> = 0>
 Future<T> async(Func&& func) {
-    auto promise = std::make_unique<Promise<T>>();
-    Future<T> future = promise->get_future();
+  auto promise = std::make_unique<Promise<T>>();
+  Future<T> future = promise->get_future();
 
-    auto task = make_task([p = std::move(promise), f = std::decay_t<Func>(std::forward<Func>(func))]() mutable {
+  auto task = make_task(
+      [p = std::move(promise), f = std::decay_t<Func>(std::forward<Func>(func))]() mutable {
         try {
-            p->set_value(f());
+          p->set_value(f());
         } catch (...) {
-            p->set_exception(std::current_exception());
+          p->set_exception(std::current_exception());
         }
-    });
-    schedule(std::move(task));
-    return future;
+      });
+  schedule(std::move(task));
+  return future;
 }
 
-} // namespace co
+}  // namespace co

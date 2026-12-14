@@ -1,9 +1,11 @@
 #include "co_cond.h"
-#include "internal/event.h"
-#include "internal/util.h"
+
 #include <cerrno>
 #include <exception>
 #include <stdexcept>
+
+#include "internal/event.h"
+#include "internal/util.h"
 
 namespace co {
 struct CoCondItem : LinkItemBase<CoCondItem> {
@@ -14,13 +16,15 @@ struct CoCondItem : LinkItemBase<CoCondItem> {
     timer.Cancel();
     wait.SetCleanup(nullptr, nullptr);
   }
-  static void Detach(void *arg) noexcept {
+  static void Detach(void* arg) noexcept {
     auto* item = static_cast<CoCondItem*>(arg);
     LinkedList<CoCondItem>::remove(item);
     item->timer.Cancel();
   }
 };
-struct CoCond::Impl { LinkedList<CoCondItem> waiters; };
+struct CoCond::Impl {
+  LinkedList<CoCondItem> waiters;
+};
 CoCond::CoCond() : impl_(std::make_unique<Impl>()) {}
 CoCond::~CoCond() {
   if (!impl_->waiters.empty()) std::terminate();
@@ -53,4 +57,4 @@ int CoCond::Timedwait(int ms) {
     return -1;
   }
 }
-} // namespace co
+}  // namespace co

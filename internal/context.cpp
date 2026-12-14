@@ -1,14 +1,15 @@
 #include "context.h"
+
 #include <assert.h>
 #include <stdint.h>
 
 namespace co {
 
 extern "C" {
-extern void coctx_swap(coctx_t *, coctx_t *) asm("coctx_swap");
+extern void coctx_swap(coctx_t*, coctx_t*) asm("coctx_swap");
 };
 
-typedef void (*ucontext_func_t) (void);
+using ucontext_func_t = void (*)();
 
 RoutineContext::RoutineContext() {
 #ifndef USE_UCONTEXT
@@ -27,7 +28,7 @@ void RoutineContext::InitCtx(char* stack_buf, size_t stack_size) {
 #endif
 }
 
-void RoutineContext::MakeCtx(coctx_func_t func, void *arg1) {
+void RoutineContext::MakeCtx(coctx_func_t func, void* arg1) {
 #ifdef USE_UCONTEXT
   func_ = func;
   arg_ = arg1;
@@ -43,7 +44,7 @@ void RoutineContext::MakeCtx(coctx_func_t func, void *arg1) {
 #ifdef USE_UCONTEXT
 void RoutineContext::Entry(uint32_t low, uint32_t high) {
   uintptr_t self = (static_cast<uintptr_t>(high) << 32) | low;
-  RoutineContext *ctx = reinterpret_cast<RoutineContext *>(self);
+  RoutineContext* ctx = reinterpret_cast<RoutineContext*>(self);
   assert(ctx);
   assert(ctx->func_);
   ctx->func_(ctx->arg_, nullptr);
@@ -58,4 +59,4 @@ void RoutineContext::Switch(RoutineContext& from, RoutineContext& to) {
 #endif
 }
 
-} // namespace co
+}  // namespace co

@@ -1,7 +1,9 @@
 #include "thread_worker.h"
-#include "co_routine.h"
-#include <system_error>
+
 #include <cerrno>
+#include <system_error>
+
+#include "co_routine.h"
 
 namespace co {
 ThreadWorker::ThreadWorker(int) {}
@@ -11,4 +13,4 @@ void ThreadWorker::run_loop(bool forever) {
   }
   ThreadEnv::Current()->RunLoop(forever);
 }
-} // namespace co
+}  // namespace co

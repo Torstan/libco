@@ -71,15 +71,39 @@ examples, and tests. On arm64 Darwin, the build uses the existing `ucontext`
 backend instead of the x86 assembly context switch, and the event loop uses the
 existing kqueue-backed epoll compatibility layer.
 
-## Test
+## Test and Lint
 
-Using Make:
+Using legacy Make (in-tree build):
 
 ```bash
 make check
 ```
 
-Using CMake:
+Using CMake + CTest + Lint (requires Bash, Python 3, `clang-format`, and `clang-tidy`; on macOS install LLVM via `brew install llvm`, on Linux via `apt install clang-tidy`):
+
+```bash
+make test
+```
+
+`make test` configures and builds `build/` with strict compiler warnings (`-Werror`) and `compile_commands.json`, runs all CTest targets (including `lint_self_test`), and runs `make lint` (`.clang-format` check + `.clang-tidy` static analysis across root, `internal/`, `test/`, and `example/`).
+
+Run formatting or lint checks standalone:
+
+```bash
+make format
+make lint
+```
+
+Run ASan, UBSan, and TSan builds and full CTest suites (using isolated `build-asan`, `build-ubsan`, and `build-tsan` directories; CMake also accepts `-DLIBCO_SANITIZER=asan|ubsan|asan_ubsan|tsan`):
+
+```bash
+make test-asan
+make test-ubsan
+make test-tsan
+make test-sanitizers
+```
+
+Using CMake directly:
 
 ```bash
 cmake -S . -B build
@@ -87,8 +111,7 @@ cmake --build build
 cd build && ctest --output-on-failure
 ```
 
-On macOS, the supported test target is the basic suite above. The `risk-check`
-and `risk-diagnose` targets remain Linux-oriented diagnostics in this phase.
+On macOS, the supported test targets are the CTest / `make check` suites and sanitizer targets above. The `risk-check` and `risk-diagnose` targets remain Linux-oriented diagnostics in this phase.
 
 ## Examples
 

@@ -18,6 +18,7 @@ available.
 */
 
 #include "coctx.h"
+
 #include <stdint.h>
 #include <stdio.h>
 #include <string.h>
@@ -55,7 +56,7 @@ namespace co {
 // | regs[5]: esi |
 // | regs[6]: ebp |
 // | regs[7]: eax |  = esp
-enum {
+enum : uint8_t {
   kEIP = 0,
   kEBP = 6,
   kESP = 7,
@@ -77,7 +78,7 @@ enum {
 //    | regs[11]: rcx |
 //    | regs[12]: rbx |
 // hig | regs[13]: rsp |
-enum {
+enum : uint8_t {
   kRDI = 7,
   kRSI = 8,
   kRETAddr = 9,
@@ -86,53 +87,53 @@ enum {
 
 // 64 bit
 extern "C" {
-extern void coctx_swap(coctx_t *, coctx_t *) asm("coctx_swap");
+extern void coctx_swap(coctx_t*, coctx_t*) asm("coctx_swap");
 #if defined(__aarch64__)
 extern void coctx_trampoline() asm("coctx_trampoline");
 #endif
 };
 
-int coctx_init(coctx_t *ctx) {
+int coctx_init(coctx_t* ctx) {
   memset(ctx, 0, sizeof(*ctx));
   return 0;
 }
 
 #if defined(__i386__)
-int coctx_make(coctx_t *ctx, coctx_func_t func, const void *s, const void *s1) {
+int coctx_make(coctx_t* ctx, coctx_func_t func, const void* s, const void* s1) {
   // make room for coctx_param
-  char *sp = ctx->ss_sp + ctx->ss_size - sizeof(coctx_param_t);
-  sp = (char *)((unsigned long)sp & -16L);
+  char* sp = ctx->ss_sp + ctx->ss_size - sizeof(coctx_param_t);
+  sp = (char*)((unsigned long)sp & -16L);
 
-  coctx_param_t *param = (coctx_param_t *)sp;
-  void **ret_addr = (void **)(sp - sizeof(void *) * 2);
-  *ret_addr = (void *)func;
+  coctx_param_t* param = (coctx_param_t*)sp;
+  void** ret_addr = (void**)(sp - sizeof(void*) * 2);
+  *ret_addr = (void*)func;
   param->s1 = s;
   param->s2 = s1;
 
   memset(ctx->regs, 0, sizeof(ctx->regs));
 
-  ctx->regs[kESP] = (char *)(sp) - sizeof(void *) * 2;
+  ctx->regs[kESP] = (char*)(sp) - sizeof(void*) * 2;
   return 0;
 }
 #elif defined(__x86_64__)
-int coctx_make(coctx_t *ctx, coctx_func_t func, const void *s, const void *s1) {
-  char *sp = ctx->ss_sp + ctx->ss_size - sizeof(void *);
-  sp = (char *)((unsigned long)sp & -16LL);
+int coctx_make(coctx_t* ctx, coctx_func_t func, const void* s, const void* s1) {
+  char* sp = ctx->ss_sp + ctx->ss_size - sizeof(void*);
+  sp = (char*)((unsigned long)sp & -16LL);
 
   memset(ctx->regs, 0, sizeof(ctx->regs));
-  void **ret_addr = (void **)(sp);
-  *ret_addr = (void *)func;
+  void** ret_addr = (void**)(sp);
+  *ret_addr = (void*)func;
 
   ctx->regs[kRSP] = sp;
 
-  ctx->regs[kRETAddr] = (char *)func;
+  ctx->regs[kRETAddr] = (char*)func;
 
-  ctx->regs[kRDI] = (char *)s;
-  ctx->regs[kRSI] = (char *)s1;
+  ctx->regs[kRDI] = (char*)s;
+  ctx->regs[kRSI] = (char*)s1;
   return 0;
 }
 #elif defined(__aarch64__)
-enum {
+enum : uint8_t {
   kArmX19 = 0,
   kArmX20 = 1,
   kArmX21 = 2,
@@ -141,20 +142,20 @@ enum {
   kArmSP = 12,
 };
 
-int coctx_make(coctx_t *ctx, coctx_func_t func, const void *s, const void *s1) {
-  uintptr_t top = reinterpret_cast<uintptr_t>(ctx->ss_sp + ctx->ss_size);
-  top &= ~uintptr_t(15);
+int coctx_make(coctx_t* ctx, coctx_func_t func, const void* s, const void* s1) {
+  char* top = ctx->ss_sp + ctx->ss_size;
+  top -= reinterpret_cast<uintptr_t>(top) & uintptr_t{15};
 
-  memset(ctx->regs, 0, sizeof(ctx->regs));
-  ctx->regs[kArmX19] = reinterpret_cast<void *>(func);
-  ctx->regs[kArmX20] = const_cast<void *>(s);
-  ctx->regs[kArmX21] = const_cast<void *>(s1);
+  memset(static_cast<void*>(ctx->regs), 0, sizeof(ctx->regs));
+  ctx->regs[kArmX19] = reinterpret_cast<void*>(func);
+  ctx->regs[kArmX20] = const_cast<void*>(s);
+  ctx->regs[kArmX21] = const_cast<void*>(s1);
   ctx->regs[kArmX29] = nullptr;
-  ctx->regs[kArmX30] = reinterpret_cast<void *>(&coctx_trampoline);
-  ctx->regs[kArmSP] = reinterpret_cast<void *>(top);
+  ctx->regs[kArmX30] = reinterpret_cast<void*>(&coctx_trampoline);
+  ctx->regs[kArmSP] = top;
   return 0;
 }
 
 #endif
 
-} // namespace co
+}  // namespace co

@@ -3,10 +3,10 @@
 namespace co {
 
 class ThreadWorker {
-public:
+ public:
   explicit ThreadWorker(int idx);
-  ~ThreadWorker() {}
+  ~ThreadWorker() = default;
   void run_loop(bool forever = true);
 };
 
-} // namespace co
+}  // namespace co

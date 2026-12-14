@@ -17,17 +17,19 @@ available.
 * limitations under the License.
 */
 
-#include "co_routine.h"
 #include <errno.h>
-#include <queue>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
 #include <unistd.h>
 
+#include <queue>
+
+#include "co_routine.h"
+
 using namespace co;
 
-const char *CGI_ENV_HOOK_LIST[] = {
+const char* CGI_ENV_HOOK_LIST[] = {
     "CGINAME",
 };
 struct stRoutineArgs_t {
@@ -43,41 +45,37 @@ void SetAndGetEnv(int iRoutineID) {
   sprintf(sBuf, "cgi_routine_%d", iRoutineID);
   int ret = setenv("CGINAME", sBuf, 1);
   if (ret) {
-    printf("%s:%d set env err ret %d errno %d %s\n", __func__, __LINE__, ret,
-           errno, strerror(errno));
+    printf("%s:%d set env err ret %d errno %d %s\n", __func__, __LINE__, ret, errno,
+           strerror(errno));
     return;
   }
   printf("routineid %d set env CGINAME %s\n", iRoutineID, sBuf);
 
   poll(nullptr, 0, 500);
 
-  char *env = getenv("CGINAME");
+  char* env = getenv("CGINAME");
   if (!env) {
-    printf("%s:%d get env err errno %d %s\n", __func__, __LINE__, errno,
-           strerror(errno));
+    printf("%s:%d get env err errno %d %s\n", __func__, __LINE__, errno, strerror(errno));
     return;
   }
   printf("routineid %d get env CGINAME %s\n", iRoutineID, env);
 }
 
-void *RoutineFunc(void *args) {
+void* RoutineFunc(void* args) {
   co_enable_hook_sys();
 
-  stRoutineArgs_t *g = (stRoutineArgs_t *)args;
+  stRoutineArgs_t* g = (stRoutineArgs_t*)args;
 
   SetAndGetEnv(g->iRoutineID);
   return nullptr;
 }
 
-int main(int argc, char *argv[]) {
-  co_set_env_list(CGI_ENV_HOOK_LIST,
-                  sizeof(CGI_ENV_HOOK_LIST) / sizeof(char *));
+int main(int /*argc*/, char* /*argv*/[]) {
+  co_set_env_list(CGI_ENV_HOOK_LIST, sizeof(CGI_ENV_HOOK_LIST) / sizeof(char*));
   stRoutineArgs_t args[3];
   for (int i = 0; i < 3; i++) {
     args[i].iRoutineID = i;
-     Coroutine *co = co_create([p = &args[i]]() {
-        RoutineFunc(p);
-     });
+    Coroutine* co = co_create([p = &args[i]]() { RoutineFunc(p); });
 
     co_resume(co);
   }

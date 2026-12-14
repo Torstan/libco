@@ -1,15 +1,18 @@
 #include "poll.h"
+
+#include <fcntl.h>
+#include <unistd.h>
+
+#include <cerrno>
+#include <new>
+#include <stdexcept>
+#include <unordered_map>
+#include <vector>
+
 #include "co_routine.h"
 #include "event.h"
 #include "io_backend.h"
 #include "util.h"
-#include <cerrno>
-#include <fcntl.h>
-#include <new>
-#include <stdexcept>
-#include <unistd.h>
-#include <unordered_map>
-#include <vector>
 
 namespace co {
 
@@ -38,32 +41,30 @@ int DupFdCloseOnExec(int fd) {
 struct PollState;
 
 struct PollItem : detail::IoSource {
-  PollState *state{nullptr};
+  PollState* state{nullptr};
   int registered_fd{-1};
   bool owns_fd{false};
   short revents{0};
 };
 
 struct PollState {
-  EpollCtx *ep_ctx;
-  struct pollfd *fds;
+  EpollCtx* ep_ctx;
+  struct pollfd* fds;
   nfds_t nfds;
   int raise_cnt{0};
   PollItem stack_items[kStackPollItemCount];
   std::vector<PollItem> heap_items;
-  PollItem *items{stack_items};
+  PollItem* items{stack_items};
   detail::WaitRecord wait;
   detail::WaitTimer timer{wait};
 
-  PollState(EpollCtx *ctx, struct pollfd *out_fds, nfds_t count)
+  PollState(EpollCtx* ctx, struct pollfd* out_fds, nfds_t count)
       : ep_ctx(ctx), fds(out_fds), nfds(count) {
     if (nfds > kStackPollItemCount) {
       heap_items.resize(nfds);
       items = heap_items.data();
     }
-    wait.SetCleanup([](void *arg) noexcept {
-      static_cast<PollState *>(arg)->Detach();
-    }, this);
+    wait.SetCleanup([](void* arg) noexcept { static_cast<PollState*>(arg)->Detach(); }, this);
   }
 
   ~PollState() {
@@ -71,8 +72,8 @@ struct PollState {
     wait.SetCleanup(nullptr, nullptr);
   }
 
-  static void OnIoEvent(detail::IoSource *source, uint32_t events) {
-    auto *item = static_cast<PollItem *>(source);
+  static void OnIoEvent(detail::IoSource* source, uint32_t events) {
+    auto* item = static_cast<PollItem*>(source);
     item->revents |= static_cast<short>(events);
     item->state->raise_cnt++;
     item->state->wait.Complete();
@@ -80,7 +81,7 @@ struct PollState {
 
   bool Register() {
     for (nfds_t i = 0; i < nfds; ++i) {
-      PollItem &item = items[i];
+      PollItem& item = items[i];
       item.state = this;
       item.notify = OnIoEvent;
       if (fds[i].fd < 0) continue;
@@ -114,7 +115,7 @@ struct PollState {
     int saved_errno = errno;
     timer.Cancel();
     for (nfds_t i = 0; i < nfds; ++i) {
-      PollItem &item = items[i];
+      PollItem& item = items[i];
       if (item.registered_fd >= 0) {
         ep_ctx->del(item.registered_fd);
         if (item.owns_fd) close(item.registered_fd);
@@ -128,7 +129,7 @@ struct PollState {
 };
 
 int WaitOnBackend(struct pollfd fds[], nfds_t nfds, int timeout) {
-  EpollCtx *ep_ctx = co_get_epoll_ct();
+  EpollCtx* ep_ctx = co_get_epoll_ct();
   if (!ep_ctx) {
     if (errno == 0) errno = ENOMEM;
     return -1;
@@ -145,17 +146,16 @@ int WaitOnBackend(struct pollfd fds[], nfds_t nfds, int timeout) {
     state.wait.Suspend();
     state.Detach();
     return state.raise_cnt;
-  } catch (const std::bad_alloc &) {
+  } catch (const std::bad_alloc&) {
     errno = ENOMEM;
     return -1;
-  } catch (const std::logic_error &) {
+  } catch (const std::logic_error&) {
     errno = EINVAL;
     return -1;
   }
 }
 
-int PollInner(struct pollfd fds[], nfds_t nfds, int timeout,
-              detail::PollFunc poll_func) {
+int PollInner(struct pollfd fds[], nfds_t nfds, int timeout, detail::PollFunc poll_func) {
   // Preserve native readiness/error semantics before using the async backend.
   int ready = poll_func ? poll_func(fds, nfds, 0) : ::poll(fds, nfds, 0);
   if (ready < 0 || timeout == 0) return ready;
@@ -169,7 +169,7 @@ int PollInner(struct pollfd fds[], nfds_t nfds, int timeout,
   return WaitOnBackend(fds, nfds, timeout);
 }
 
-} // namespace
+}  // namespace
 
 bool detail::WaitForReadableSocket(int fd) {
   pollfd pfd{fd, POLLIN, 0};
@@ -180,8 +180,7 @@ bool detail::WaitForReadableSocket(int fd) {
 #endif
 }
 
-int detail::PollWait(struct pollfd fds[], nfds_t nfds, int timeout_ms,
-                     PollFunc poll_func) {
+int detail::PollWait(struct pollfd fds[], nfds_t nfds, int timeout_ms, PollFunc poll_func) {
   if (nfds <= 1) return PollInner(fds, nfds, timeout_ms, poll_func);
 
   std::vector<pollfd> merged;
@@ -202,7 +201,7 @@ int detail::PollWait(struct pollfd fds[], nfds_t nfds, int timeout_ms,
       }
       merged_idx[i] = it->second;
     }
-  } catch (const std::bad_alloc &) {
+  } catch (const std::bad_alloc&) {
     errno = ENOMEM;
     return -1;
   }
@@ -223,16 +222,14 @@ int detail::PollWait(struct pollfd fds[], nfds_t nfds, int timeout_ms,
 
 struct FdWatcher::Impl : detail::IoSource {
   struct WaitSlot {
-    Impl *owner;
+    Impl* owner;
     bool is_read;
     short revents{0};
     detail::WaitRecord wait;
     detail::WaitTimer timer{wait};
 
-    WaitSlot(Impl *o, bool r) : owner(o), is_read(r) {
-      wait.SetCleanup([](void *arg) noexcept {
-        static_cast<WaitSlot *>(arg)->Detach();
-      }, this);
+    WaitSlot(Impl* o, bool r) : owner(o), is_read(r) {
+      wait.SetCleanup([](void* arg) noexcept { static_cast<WaitSlot*>(arg)->Detach(); }, this);
     }
     ~WaitSlot() {
       Detach();
@@ -241,26 +238,26 @@ struct FdWatcher::Impl : detail::IoSource {
     void Detach() noexcept {
       timer.Cancel();
       if (!owner) return;
-      WaitSlot *&slot = is_read ? owner->read_slot : owner->write_slot;
+      WaitSlot*& slot = is_read ? owner->read_slot : owner->write_slot;
       if (slot == this) slot = nullptr;
       owner = nullptr;
     }
   };
 
-  EpollCtx *ep_ctx{nullptr};
-  void *handle{nullptr};
+  EpollCtx* ep_ctx{nullptr};
+  void* handle{nullptr};
   int fd{-1};
-  WaitSlot *read_slot{nullptr};
-  WaitSlot *write_slot{nullptr};
+  WaitSlot* read_slot{nullptr};
+  WaitSlot* write_slot{nullptr};
   short active_mask{0};
 
-  static void OnIoEvent(detail::IoSource *source, uint32_t events) {
-    auto *self = static_cast<Impl *>(source);
+  static void OnIoEvent(detail::IoSource* source, uint32_t events) {
+    auto* self = static_cast<Impl*>(source);
     const short ev = static_cast<short>(events);
     bool handled_read = false;
     bool handled_write = false;
     if (self->read_slot && (ev & (POLLIN | POLLERR | POLLHUP))) {
-      WaitSlot *slot = self->read_slot;
+      WaitSlot* slot = self->read_slot;
       self->read_slot = nullptr;
       slot->owner = nullptr;
       slot->revents |= ev;
@@ -268,7 +265,7 @@ struct FdWatcher::Impl : detail::IoSource {
       handled_read = true;
     }
     if (self->write_slot && (ev & (POLLOUT | POLLERR | POLLHUP))) {
-      WaitSlot *slot = self->write_slot;
+      WaitSlot* slot = self->write_slot;
       self->write_slot = nullptr;
       slot->owner = nullptr;
       slot->revents |= ev;
@@ -291,7 +288,7 @@ struct FdWatcher::Impl : detail::IoSource {
 
   void cancelRead() noexcept {
     if (read_slot) {
-      WaitSlot *slot = read_slot;
+      WaitSlot* slot = read_slot;
       read_slot = nullptr;
       slot->owner = nullptr;
       slot->revents |= POLLHUP;
@@ -301,7 +298,7 @@ struct FdWatcher::Impl : detail::IoSource {
 
   void cancelWrite() noexcept {
     if (write_slot) {
-      WaitSlot *slot = write_slot;
+      WaitSlot* slot = write_slot;
       write_slot = nullptr;
       slot->owner = nullptr;
       slot->revents |= POLLHUP;
@@ -321,7 +318,7 @@ struct FdWatcher::Impl : detail::IoSource {
     active_mask = 0;
   }
 
-  int waitEvent(int target_fd, bool is_read, int timeout_ms, short *revents) {
+  int waitEvent(int target_fd, bool is_read, int timeout_ms, short* revents) {
     if (revents) *revents = 0;
     if (target_fd < 0) {
       errno = EBADF;
@@ -329,14 +326,13 @@ struct FdWatcher::Impl : detail::IoSource {
     }
     if (timeout_ms == 0) {
       pollfd pfd{target_fd,
-                 is_read ? short(POLLIN | POLLERR | POLLHUP)
-                         : short(POLLOUT | POLLERR | POLLHUP),
+                 is_read ? short(POLLIN | POLLERR | POLLHUP) : short(POLLOUT | POLLERR | POLLHUP),
                  0};
       int ready = ::poll(&pfd, 1, 0);
       if (ready > 0 && revents) *revents = pfd.revents;
       return ready;
     }
-    EpollCtx *ctx = co_get_epoll_ct();
+    EpollCtx* ctx = co_get_epoll_ct();
     if (!ctx) {
       if (errno == 0) errno = ENOMEM;
       return -1;
@@ -346,13 +342,13 @@ struct FdWatcher::Impl : detail::IoSource {
     }
     if (!handle) {
       notify = OnIoEvent;
-      handle = ctx->watchAttach(target_fd, static_cast<detail::IoSource *>(this));
+      handle = ctx->watchAttach(target_fd, static_cast<detail::IoSource*>(this));
       if (!handle) return -1;
       ep_ctx = ctx;
       fd = target_fd;
       active_mask = 0;
     }
-    WaitSlot *&active_slot = is_read ? read_slot : write_slot;
+    WaitSlot*& active_slot = is_read ? read_slot : write_slot;
     if (active_slot != nullptr) {
       errno = EBUSY;
       return -1;
@@ -375,10 +371,10 @@ struct FdWatcher::Impl : detail::IoSource {
       slot.Detach();
       if (revents) *revents = slot.revents;
       return slot.revents != 0 ? 1 : 0;
-    } catch (const std::bad_alloc &) {
+    } catch (const std::bad_alloc&) {
       errno = ENOMEM;
       return -1;
-    } catch (const std::logic_error &) {
+    } catch (const std::logic_error&) {
       errno = EINVAL;
       return -1;
     }
@@ -387,8 +383,8 @@ struct FdWatcher::Impl : detail::IoSource {
 
 FdWatcher::FdWatcher() = default;
 FdWatcher::~FdWatcher() { detach(); }
-FdWatcher::FdWatcher(FdWatcher &&) noexcept = default;
-FdWatcher &FdWatcher::operator=(FdWatcher &&other) noexcept {
+FdWatcher::FdWatcher(FdWatcher&&) noexcept = default;
+FdWatcher& FdWatcher::operator=(FdWatcher&& other) noexcept {
   if (this != &other) {
     detach();
     impl_ = std::move(other.impl_);
@@ -396,11 +392,11 @@ FdWatcher &FdWatcher::operator=(FdWatcher &&other) noexcept {
   return *this;
 }
 
-int FdWatcher::waitRead(int fd, int timeout_ms, short *revents) {
+int FdWatcher::waitRead(int fd, int timeout_ms, short* revents) {
   if (!impl_) {
     try {
       impl_ = std::make_unique<Impl>();
-    } catch (const std::bad_alloc &) {
+    } catch (const std::bad_alloc&) {
       errno = ENOMEM;
       return -1;
     }
@@ -408,11 +404,11 @@ int FdWatcher::waitRead(int fd, int timeout_ms, short *revents) {
   return impl_->waitEvent(fd, true, timeout_ms, revents);
 }
 
-int FdWatcher::waitWrite(int fd, int timeout_ms, short *revents) {
+int FdWatcher::waitWrite(int fd, int timeout_ms, short* revents) {
   if (!impl_) {
     try {
       impl_ = std::make_unique<Impl>();
-    } catch (const std::bad_alloc &) {
+    } catch (const std::bad_alloc&) {
       errno = ENOMEM;
       return -1;
     }
@@ -435,4 +431,4 @@ void FdWatcher::detach() noexcept {
   if (impl_) impl_->detach();
 }
 
-} // namespace co
+}  // namespace co

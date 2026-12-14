@@ -132,5 +132,9 @@ ThreadEnv -> RoutineContext / EpollCtx / Timeout
 - For public-header changes, verify that affected headers compile independently
   and inspect their transitive includes. For waiting/scheduling changes, exercise
   completion, cleanup, suspended lifetime, and task-destructor reentrancy paths.
-  Run the relevant existing tests; do not treat a passing test suite as proof that
-  all implementation details are hidden.
+  Run `make test` to verify CMake strict-warning builds, CTest (including
+  `lint_self_test`), `.clang-format`, and `.clang-tidy`; use `make format` and
+  `make lint` for standalone formatting/lint checks, and `make test-asan`,
+  `make test-ubsan`, `make test-tsan`, or `make test-sanitizers` when changing
+  memory, concurrency, or low-level runtime paths. Do not treat a passing test
+  suite as proof that all implementation details are hidden.

@@ -17,48 +17,49 @@ available.
 * limitations under the License.
 */
 
+#include <arpa/inet.h>
+#include <errno.h>
+#include <fcntl.h>
+#include <netinet/in.h>
+#include <signal.h>
+#include <stdint.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#include <sys/socket.h>
+#include <sys/time.h>
+#include <sys/un.h>
+#include <sys/wait.h>
+#include <unistd.h>
+
+#include <atomic>
+#include <list>
+#include <memory>
+#include <mutex>
+#include <stack>
+#include <thread>
+#include <vector>
+
 #include "co_routine.h"
 #include "internal/poll.h"
 #include "internal/util.h"
 #include "thread_worker.h"
 
-#include <signal.h>
-#include <stack>
-#include <stdint.h>
-#include <stdio.h>
-#include <stdlib.h>
-#include <string.h>
-#include <sys/time.h>
-
-#include <arpa/inet.h>
-#include <atomic>
-#include <errno.h>
-#include <fcntl.h>
-#include <list>
-#include <memory>
-#include <mutex>
-#include <netinet/in.h>
-#include <sys/socket.h>
-#include <sys/un.h>
-#include <sys/wait.h>
-#include <thread>
-#include <unistd.h>
-#include <vector>
-
 #ifdef __FreeBSD__
-#include <cstring>
 #include <sys/types.h>
 #include <sys/wait.h>
+
+#include <cstring>
 #endif
 
 using namespace std;
 using namespace co;
 struct task_t {
-  Coroutine *co;
+  Coroutine* co;
   int fd;
 };
 
-static void CloseTask(task_t *task) {
+static void CloseTask(task_t* task) {
   if (task->fd < 0) {
     return;
   }
@@ -66,7 +67,7 @@ static void CloseTask(task_t *task) {
   task->fd = -1;
 }
 
-static bool WriteAll(int fd, const char *buf, int len) {
+static bool WriteAll(int fd, const char* buf, int len) {
   int written = 0;
   while (written < len) {
     int ret = write(fd, buf + written, len - written);
@@ -75,7 +76,7 @@ static bool WriteAll(int fd, const char *buf, int len) {
       continue;
     }
     if (-1 == ret && EAGAIN == errno) {
-      struct pollfd pf = {0};
+      struct pollfd pf = {};
       pf.fd = fd;
       pf.events = (POLLOUT | POLLERR | POLLHUP);
       co_poll(&pf, 1, 1000);
@@ -86,7 +87,7 @@ static bool WriteAll(int fd, const char *buf, int len) {
   return true;
 }
 
-static thread_local stack<task_t *> g_readwrite;
+static thread_local stack<task_t*> g_readwrite;
 static thread_local int g_listen_fd = -1;
 static int SetNonBlock(int iSock) {
   int iFlags;
@@ -98,11 +99,10 @@ static int SetNonBlock(int iSock) {
   return ret;
 }
 
-static void *readwrite_routine(void *arg) {
-
+static void* readwrite_routine(void* arg) {
   co_enable_hook_sys();
 
-  task_t *co = (task_t *)arg;
+  task_t* co = (task_t*)arg;
   char buf[1024 * 16];
   for (;;) {
     if (-1 == co->fd) {
@@ -126,17 +126,17 @@ static void *readwrite_routine(void *arg) {
       break;
     }
   }
-  return 0;
+  return nullptr;
 }
 
 class Worker {
-private:
+ private:
   int worker_id_;
   std::mutex mutex_;
   std::list<int> pending_fds_;
   std::atomic<bool> has_pending_fds_{false};
 
-public:
+ public:
   Worker(int worker_id) : worker_id_(worker_id) {}
   void dispatch_fd(int fd) {
     std::lock_guard<std::mutex> lock(mutex_);
@@ -146,8 +146,7 @@ public:
 
   int reap_fds() {
     // 本函数在co_eventloop时调用，不可发生切换
-    if (g_readwrite.empty())
-      return 0;
+    if (g_readwrite.empty()) return 0;
 
     if (has_pending_fds_.load(std::memory_order_relaxed)) {
       std::list<int> pending_fds;
@@ -156,14 +155,13 @@ public:
         pending_fds.swap(pending_fds_);
         has_pending_fds_.store(false, std::memory_order_relaxed);
       }
-      if (pending_fds.size() == 0)
-        return 0;
+      if (pending_fds.size() == 0) return 0;
 
       while (!pending_fds.empty() && !g_readwrite.empty()) {
         int fd = pending_fds.front();
         printf("fd %d on work id %d\n", fd, worker_id_);
         pending_fds.pop_front();
-        task_t *co = g_readwrite.top();
+        task_t* co = g_readwrite.top();
         g_readwrite.pop();
         co->fd = fd;
         co_resume(co->co);
@@ -176,10 +174,10 @@ public:
     }
     return 0;
   }
-  static void *reap_fds_routine(void *w) {
+  static void* reap_fds_routine(void* w) {
     co_enable_hook_sys();
     for (;;) {
-      (static_cast<Worker *>(w))->reap_fds();
+      (static_cast<Worker*>(w))->reap_fds();
       poll(nullptr, 0, 1);
     }
     return nullptr;
@@ -187,17 +185,13 @@ public:
   void run(int co_cnt) {
     co_enable_hook_sys();
     for (int i = 0; i < co_cnt; i++) {
-      task_t *task = (task_t *)calloc(1, sizeof(task_t));
+      task_t* task = (task_t*)calloc(1, sizeof(task_t));
       task->fd = -1;
-      task->co = co_create([task]() {
-        readwrite_routine(task);
-      });
+      task->co = co_create([task]() { readwrite_routine(task); });
       co_resume(task->co);
     }
     {
-      Coroutine *co = co_create([this]() {
-        reap_fds_routine(this);
-      });
+      Coroutine* co = co_create([this]() { reap_fds_routine(this); });
       co_resume(co);
     }
     ThreadWorker tw(worker_id_);
@@ -206,21 +200,21 @@ public:
     exit(0);
   }
 };
-std::vector<Worker *> g_workers;
+std::vector<Worker*> g_workers;
 
-static void *accept_routine() {
+static void* accept_routine() {
   co_enable_hook_sys();
   printf("accept_routine\n");
   fflush(stdout);
   size_t dispatch_worker_id = 0;
   for (;;) {
-    struct sockaddr_in addr; // maybe sockaddr_un;
+    struct sockaddr_in addr;  // maybe sockaddr_un;
     memset(&addr, 0, sizeof(addr));
     socklen_t len = sizeof(addr);
 
-    int fd = co_accept(g_listen_fd, (struct sockaddr *)&addr, &len);
+    int fd = co_accept(g_listen_fd, (struct sockaddr*)&addr, &len);
     if (fd < 0) {
-      struct pollfd pf = {0};
+      struct pollfd pf = {};
       pf.fd = g_listen_fd;
       pf.events = (POLLIN | POLLERR | POLLHUP);
       co_poll(&pf, 1, 1000);
@@ -233,17 +227,16 @@ static void *accept_routine() {
     g_workers[dispatch_worker_id]->dispatch_fd(fd);
     dispatch_worker_id = (dispatch_worker_id + 1) % worker_sz;
   }
-  return 0;
+  return nullptr;
 }
 
-static void SetAddr(const char *pszIP, const unsigned short shPort,
-                    struct sockaddr_in &addr) {
-  bzero(&addr, sizeof(addr));
+static void SetAddr(const char* pszIP, const unsigned short shPort, struct sockaddr_in& addr) {
+  memset(&addr, 0, sizeof(addr));
   addr.sin_family = AF_INET;
   addr.sin_port = htons(shPort);
   int nIP = 0;
-  if (!pszIP || '\0' == *pszIP || 0 == strcmp(pszIP, "0") ||
-      0 == strcmp(pszIP, "0.0.0.0") || 0 == strcmp(pszIP, "*")) {
+  if (!pszIP || '\0' == *pszIP || 0 == strcmp(pszIP, "0") || 0 == strcmp(pszIP, "0.0.0.0") ||
+      0 == strcmp(pszIP, "*")) {
     nIP = htonl(INADDR_ANY);
   } else {
     nIP = inet_addr(pszIP);
@@ -251,20 +244,18 @@ static void SetAddr(const char *pszIP, const unsigned short shPort,
   addr.sin_addr.s_addr = nIP;
 }
 
-static int CreateTcpSocket(const unsigned short shPort /* = 0 */,
-                           const char *pszIP /* = "*" */,
+static int CreateTcpSocket(const unsigned short shPort /* = 0 */, const char* pszIP /* = "*" */,
                            bool bReuse /* = false */) {
   int fd = socket(AF_INET, SOCK_STREAM, IPPROTO_TCP);
   if (fd >= 0) {
     if (shPort != 0) {
       if (bReuse) {
         int nReuseAddr = 1;
-        setsockopt(fd, SOL_SOCKET, SO_REUSEADDR, &nReuseAddr,
-                   sizeof(nReuseAddr));
+        setsockopt(fd, SOL_SOCKET, SO_REUSEADDR, &nReuseAddr, sizeof(nReuseAddr));
       }
       struct sockaddr_in addr;
       SetAddr(pszIP, shPort, addr);
-      int ret = ::bind(fd, (struct sockaddr *)&addr, sizeof(addr));
+      int ret = ::bind(fd, (struct sockaddr*)&addr, sizeof(addr));
       if (ret != 0) {
         close(fd);
         return -1;
@@ -274,21 +265,22 @@ static int CreateTcpSocket(const unsigned short shPort /* = 0 */,
   return fd;
 }
 
-int main(int argc, char *argv[]) {
+int main(int argc, char* argv[]) {
   struct sigaction sa{};
   sa.sa_handler = SIG_IGN;
   sigaction(SIGPIPE, &sa, nullptr);
   if (argc < 5) {
-    printf("Usage:\n"
-           "example_echosvr [IP] [PORT] [TASK_COUNT] [PROCESS_COUNT]\n"
-           "example_echosvr [IP] [PORT] [TASK_COUNT] [PROCESS_COUNT] -d   # "
-           "daemonize mode\n");
+    printf(
+        "Usage:\n"
+        "example_echosvr [IP] [PORT] [TASK_COUNT] [PROCESS_COUNT]\n"
+        "example_echosvr [IP] [PORT] [TASK_COUNT] [PROCESS_COUNT] -d   # "
+        "daemonize mode\n");
     return -1;
   }
-  const char *ip = argv[1];
-  int port = atoi(argv[2]);
-  int cnt = atoi(argv[3]);
-  int proccnt = atoi(argv[4]);
+  const char* ip = argv[1];
+  int port = static_cast<int>(strtol(argv[2], nullptr, 10));
+  int cnt = static_cast<int>(strtol(argv[3], nullptr, 10));
+  int proccnt = static_cast<int>(strtol(argv[4], nullptr, 10));
   // bool deamonize = argc >= 6 && strcmp(argv[5], "-d") == 0;
 
   g_listen_fd = CreateTcpSocket(port, ip, true);
@@ -297,8 +289,7 @@ int main(int argc, char *argv[]) {
     return -1;
   }
   if (listen(g_listen_fd, 1024) < 0) {
-    printf("listen %d %s:%d failed: %s\n", g_listen_fd, ip, port,
-           strerror(errno));
+    printf("listen %d %s:%d failed: %s\n", g_listen_fd, ip, port, strerror(errno));
     close(g_listen_fd);
     return -1;
   }
@@ -308,14 +299,12 @@ int main(int argc, char *argv[]) {
   g_workers.reserve(proccnt);
 
   for (int k = 0; k < proccnt; k++) {
-    Worker *w = new Worker(k);
+    Worker* w = new Worker(k);
     g_workers.push_back(w);
     std::thread([w, cnt]() { w->run(cnt); }).detach();
   }
 
-  Coroutine *accept_co = co_create([]() {
-    accept_routine();
-  });
+  Coroutine* accept_co = co_create([]() { accept_routine(); });
   co_resume(accept_co);
 
   ThreadWorker main_worker(-1);

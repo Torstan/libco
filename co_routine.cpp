@@ -18,6 +18,14 @@ available.
 */
 
 #include "co_routine.h"
+
+#include <cerrno>
+#include <deque>
+#include <memory>
+#include <new>
+#include <stdexcept>
+#include <system_error>
+
 #include "internal/co_link.h"
 #include "internal/context.h"
 #include "internal/event.h"
@@ -29,23 +37,16 @@ available.
 #include "internal/util.h"
 #include "task.h"
 
-#include <cerrno>
-#include <deque>
-#include <memory>
-#include <new>
-#include <stdexcept>
-#include <system_error>
-
 namespace co {
 
 class ThreadEnvTls {
  public:
   ~ThreadEnvTls() {
-    ThreadEnv *to_delete = env;
+    ThreadEnv* to_delete = env;
     env = nullptr;
     delete to_delete;
   }
-  ThreadEnv *env{nullptr};
+  ThreadEnv* env{nullptr};
 };
 
 static thread_local ThreadEnvTls gCoEnvPerThread;
@@ -53,20 +54,20 @@ static constexpr int kDefaultStackSize = 256 * 1024;
 
 struct Coroutine::Impl {
   RoutineContext routine_ctx_;
-  ThreadEnv *owner_{ThreadEnv::Current()};
-  Coroutine *caller_{nullptr};
-  detail::WaitRecord *waiting_{nullptr};
-  Coroutine *finished_next_{nullptr};
+  ThreadEnv* owner_{ThreadEnv::Current()};
+  Coroutine* caller_{nullptr};
+  detail::WaitRecord* waiting_{nullptr};
+  Coroutine* finished_next_{nullptr};
   bool auto_reap_{false};
   std::function<void()> func_;
   bool started_{false};
   bool ended_{false};
   bool is_main_{false};
   bool enable_sys_hook_{false};
-  void *sys_envs_{nullptr};
+  void* sys_envs_{nullptr};
   std::unique_ptr<StackMem> stack_mem_;
 
-  explicit Impl(std::function<void()> &&func) : func_(std::move(func)) {
+  explicit Impl(std::function<void()>&& func) : func_(std::move(func)) {
     if (func_) {
       stack_mem_ = std::make_unique<StackMem>(kDefaultStackSize);
       routine_ctx_.InitCtx(stack_mem_->GetStackBuffer(), kDefaultStackSize);
@@ -76,35 +77,36 @@ struct Coroutine::Impl {
 
 struct ThreadEnv::Impl {
   EpollCtx epoll_ctx_;
-  Coroutine *main_coroutine_{nullptr};
-  Coroutine *current_{nullptr};
+  Coroutine* main_coroutine_{nullptr};
+  Coroutine* current_{nullptr};
   Timeout timers_;
   LinkedList<detail::WaitRecord> ready_;
   std::deque<std::unique_ptr<Task>> pending_tasks_;
-  Coroutine *finished_coroutines_{nullptr};
+  Coroutine* finished_coroutines_{nullptr};
 };
 
 void Coroutine::EnableHook() { impl_->enable_sys_hook_ = true; }
 void Coroutine::DisableHook() { impl_->enable_sys_hook_ = false; }
 bool Coroutine::IsHookEnabled() const { return impl_->enable_sys_hook_; }
-void *&detail::CoroutineEnvs(Coroutine &co) { return co.impl_->sys_envs_; }
+void*& detail::CoroutineEnvs(Coroutine& co) { return co.impl_->sys_envs_; }
 
 int Coroutine::Run() {
   try {
     if (impl_->func_) impl_->func_();
-  } catch (...) {
+  } catch (...) {  // NOLINT(bugprone-empty-catch): uncaught exceptions must not escape coroutine
+                   // trampoline
   }
   impl_->ended_ = true;
   co_yield_ct();
   return 0;
 }
 
-Coroutine::Coroutine(std::function<void()> &&func)
+Coroutine::Coroutine(std::function<void()>&& func)
     : impl_(std::make_unique<Impl>(std::move(func))) {}
 
 Coroutine::~Coroutine() { co_cleanup_sys_envs(impl_->sys_envs_); }
 
-Coroutine *Coroutine::Create(std::function<void()> &&func) {
+Coroutine* Coroutine::Create(std::function<void()>&& func) {
   if (!func) {
     errno = EINVAL;
     return nullptr;
@@ -115,33 +117,32 @@ Coroutine *Coroutine::Create(std::function<void()> &&func) {
       return nullptr;
     }
     return new Coroutine(std::move(func));
-  } catch (const std::bad_alloc &) {
+  } catch (const std::bad_alloc&) {
     errno = ENOMEM;
     return nullptr;
   }
 }
 
-Coroutine *Coroutine::Self() {
-  ThreadEnv *env = ThreadEnv::Current();
+Coroutine* Coroutine::Self() {
+  ThreadEnv* env = ThreadEnv::Current();
   return env ? env->impl_->current_ : nullptr;
 }
 
 void Coroutine::Yield() { impl_->owner_->Yield(*this); }
 void Coroutine::Resume() { impl_->owner_->Resume(*this); }
 
-void ThreadEnv::Resume(Coroutine &co) {
-  if (Current() != this || co.impl_->is_main_ || co.impl_->owner_ != this ||
-      co.impl_->caller_ || co.impl_->waiting_ || impl_->current_ == &co) {
+void ThreadEnv::Resume(Coroutine& co) {
+  if (Current() != this || co.impl_->is_main_ || co.impl_->owner_ != this || co.impl_->caller_ ||
+      co.impl_->waiting_ || impl_->current_ == &co) {
     throw std::logic_error("cannot resume an active or foreign coroutine");
   }
   if (co.impl_->ended_) return;
   if (!co.impl_->started_) {
     co.impl_->routine_ctx_.MakeCtx(
-        [](void *arg, void *) { return static_cast<Coroutine *>(arg)->Run(); },
-        &co);
+        [](void* arg, void*) { return static_cast<Coroutine*>(arg)->Run(); }, &co);
     co.impl_->started_ = true;
   }
-  Coroutine *previous = impl_->current_;
+  Coroutine* previous = impl_->current_;
   co.impl_->caller_ = previous;
   impl_->current_ = &co;
   RoutineContext::Switch(previous->impl_->routine_ctx_, co.impl_->routine_ctx_);
@@ -153,11 +154,11 @@ void ThreadEnv::Resume(Coroutine &co) {
   }
 }
 
-void ThreadEnv::Yield(Coroutine &co) {
+void ThreadEnv::Yield(Coroutine& co) {
   if (Current() != this || impl_->current_ != &co || !co.impl_->caller_) {
     throw std::logic_error("cannot yield without a coroutine caller");
   }
-  Coroutine *caller = co.impl_->caller_;
+  Coroutine* caller = co.impl_->caller_;
   co.impl_->caller_ = nullptr;
   impl_->current_ = caller;
   RoutineContext::Switch(co.impl_->routine_ctx_, caller->impl_->routine_ctx_);
@@ -174,8 +175,8 @@ void Coroutine::Reset() {
 }
 
 void Coroutine::Free() {
-  if (ThreadEnv::Current() != impl_->owner_ || impl_->is_main_ ||
-      impl_->auto_reap_ || (impl_->started_ && !impl_->ended_)) {
+  if (ThreadEnv::Current() != impl_->owner_ || impl_->is_main_ || impl_->auto_reap_ ||
+      (impl_->started_ && !impl_->ended_)) {
     throw std::logic_error("cannot free a main, scheduler-owned, running or suspended coroutine");
   }
   delete this;
@@ -196,24 +197,24 @@ ThreadEnv::~ThreadEnv() {
   impl_->main_coroutine_ = nullptr;
 }
 
-ThreadEnv *ThreadEnv::Current() { return gCoEnvPerThread.env; }
+ThreadEnv* ThreadEnv::Current() { return gCoEnvPerThread.env; }
 
 bool ThreadEnv::Init() {
   if (gCoEnvPerThread.env) return true;
   try {
     gCoEnvPerThread.env = new ThreadEnv();
     return true;
-  } catch (const std::bad_alloc &) {
+  } catch (const std::bad_alloc&) {
     errno = ENOMEM;
     return false;
-  } catch (const std::system_error &e) {
+  } catch (const std::system_error& e) {
     errno = e.code().value();
     return false;
   }
 }
 
 void ThreadEnv::Reap() {
-  while (auto *co = impl_->finished_coroutines_) {
+  while (auto* co = impl_->finished_coroutines_) {
     impl_->finished_coroutines_ = co->impl_->finished_next_;
     delete co;
   }
@@ -225,14 +226,15 @@ void ThreadEnv::RunTasks() {
     while (!impl_->pending_tasks_.empty()) {
       auto task = std::move(impl_->pending_tasks_.front());
       impl_->pending_tasks_.pop_front();
-      Task *borrowed = task.get();
-      Coroutine *co = co_create([borrowed] {
+      Task* borrowed = task.get();
+      Coroutine* co = co_create([borrowed] {
         std::unique_ptr<Task> owned(borrowed);
         owned->run();
       });
       if (!co) throw std::bad_alloc();
       co->impl_->auto_reap_ = true;
-      task.release();
+      Task* released = task.release();
+      (void)released;
       co_resume(co);
     }
     RunReady();
@@ -241,8 +243,8 @@ void ThreadEnv::RunTasks() {
 }
 
 void ThreadEnv::RunReady() {
-  while (auto *wait = impl_->ready_.pop_head()) {
-    Coroutine *co = wait->coroutine_;
+  while (auto* wait = impl_->ready_.pop_head()) {
+    Coroutine* co = wait->coroutine_;
     wait->Detach();
     co->impl_->waiting_ = nullptr;
     Resume(*co);
@@ -250,8 +252,7 @@ void ThreadEnv::RunReady() {
 }
 
 namespace detail {
-WaitRecord::WaitRecord()
-    : coroutine_(Coroutine::Self()), owner_(ThreadEnv::Current()) {
+WaitRecord::WaitRecord() : coroutine_(Coroutine::Self()), owner_(ThreadEnv::Current()) {
   if (!coroutine_ || coroutine_->impl_->is_main_) {
     throw std::logic_error("cannot wait on a not-ready Future without a coroutine context");
   }
@@ -263,7 +264,7 @@ WaitRecord::~WaitRecord() {
   Detach();
   if (coroutine_->impl_->waiting_ == this) coroutine_->impl_->waiting_ = nullptr;
 }
-void WaitRecord::SetCleanup(void (*cleanup)(void *) noexcept, void *arg) {
+void WaitRecord::SetCleanup(void (*cleanup)(void*) noexcept, void* arg) {
   cleanup_ = cleanup;
   arg_ = arg;
 }
@@ -273,7 +274,7 @@ void WaitRecord::Detach() noexcept {
   if (cleanup) cleanup(arg_);
 }
 void WaitRecord::Suspend() {
-  if (owner_ != ThreadEnv::Current() || coroutine_ != Coroutine::Self()) {
+  if (!coroutine_ || owner_ != ThreadEnv::Current() || coroutine_ != Coroutine::Self()) {
     throw std::logic_error("wait belongs to another coroutine");
   }
   if (completed_) return;
@@ -303,15 +304,17 @@ int WaitTimer::ArmAfter(int timeout_ms) {
   expire_time_ms = now + static_cast<unsigned long long>(timeout_ms);
   return waiter_.owner_->impl_->timers_.AddItem(this, now);
 }
-} // namespace detail
+}  // namespace detail
 
 void ThreadEnv::RunLoop(bool forever) {
   RunTasks();
   if (forever) {
-    EventLoop([](void *arg) {
-      static_cast<ThreadEnv *>(arg)->RunTasks();
-      return 0;
-    }, this);
+    EventLoop(
+        [](void* arg) {
+          static_cast<ThreadEnv*>(arg)->RunTasks();
+          return 0;
+        },
+        this);
   }
 }
 
@@ -329,7 +332,7 @@ int co_poll(struct pollfd fds[], nfds_t nfds, int timeout_ms) {
   return detail::PollWait(fds, nfds, timeout_ms, nullptr);
 }
 
-void ThreadEnv::EventLoop(pfn_co_eventloop_t func, void *arg) {
+void ThreadEnv::EventLoop(pfn_co_eventloop_t func, void* arg) {
   for (;;) {
     int ret = impl_->epoll_ctx_.wait(1);
     if (ret < 0) {
@@ -339,13 +342,13 @@ void ThreadEnv::EventLoop(pfn_co_eventloop_t func, void *arg) {
     // Collect the complete batch before any waiter may destroy registrations.
     for (int i = 0; i < ret; ++i) {
       auto ev = impl_->epoll_ctx_.event(i);
-      auto *source = static_cast<detail::IoSource *>(ev.data);
+      auto* source = static_cast<detail::IoSource*>(ev.data);
       source->notify(source, ev.events);
     }
     TimerList expired;
     impl_->timers_.TakeAll(GetTickMS(), &expired);
-    while (auto *item = expired.pop_head()) {
-      static_cast<detail::WaitTimer *>(item)->waiter_.Complete();
+    while (auto* item = expired.pop_head()) {
+      static_cast<detail::WaitTimer*>(item)->waiter_.Complete();
     }
     RunReady();
     Reap();
@@ -353,14 +356,14 @@ void ThreadEnv::EventLoop(pfn_co_eventloop_t func, void *arg) {
   }
 }
 
-void co_eventloop(pfn_co_eventloop_t func, void *arg) {
+void co_eventloop(pfn_co_eventloop_t func, void* arg) {
   if (!ThreadEnv::Init()) return;
   ThreadEnv::Current()->EventLoop(func, arg);
 }
 
-EpollCtx *co_get_epoll_ct() {
+EpollCtx* co_get_epoll_ct() {
   if (!ThreadEnv::Current() && !ThreadEnv::Init()) return nullptr;
   return &ThreadEnv::Current()->impl_->epoll_ctx_;
 }
 
-} // namespace co
+}  // namespace co

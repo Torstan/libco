@@ -17,7 +17,7 @@ class Timeout {
   long long start_idx{0};
 
  public:
-  int AddItem(TimerItem *item, unsigned long long now_ms) {
+  int AddItem(TimerItem* item, unsigned long long now_ms) {
     if (now_ms < start_time_ms || item->expire_time_ms < now_ms) {
       return __LINE__;
     }
@@ -29,15 +29,14 @@ class Timeout {
     return 0;
   }
 
-  static void Remove(TimerItem *item) noexcept { TimerList::remove(item); }
+  static void Remove(TimerItem* item) noexcept { TimerList::remove(item); }
 
   // Append only items whose deadline is <= now_ms; retain later deadlines.
-  void TakeAll(unsigned long long now_ms, TimerList *result) {
+  void TakeAll(unsigned long long now_ms, TimerList* result) {
     if (now_ms < start_time_ms) return;
     unsigned long long diff = now_ms - start_time_ms;
-    int cnt = diff >= static_cast<unsigned long long>(item_size)
-                  ? item_size
-                  : static_cast<int>(diff) + 1;
+    int cnt =
+        diff >= static_cast<unsigned long long>(item_size) ? item_size : static_cast<int>(diff) + 1;
     TimerList pending;
     for (int i = 0; i < cnt; ++i) {
       pending.join(items[(start_idx + i) % item_size]);
@@ -45,7 +44,7 @@ class Timeout {
     start_time_ms = now_ms;
     start_idx += cnt - 1;
     // Reinsert only after scanning and advancing, so no item is scanned twice.
-    while (auto *item = pending.pop_head()) {
+    while (auto* item = pending.pop_head()) {
       if (item->expire_time_ms <= now_ms) {
         result->add_tail(item);
       } else {
@@ -55,4 +54,4 @@ class Timeout {
   }
 };
 
-} // namespace co
+}  // namespace co

@@ -17,28 +17,29 @@ available.
 * limitations under the License.
 */
 
-#include "co_routine.h"
-
 #include <pthread.h>
 #include <stdint.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <unistd.h>
+
 #include <vector>
+
+#include "co_routine.h"
 
 using namespace co;
 
-int loop(void *) { return 0; }
-static void *routine_func(void *) {
-  co_eventloop(loop, 0);
-  return 0;
+int loop(void*) { return 0; }
+static void* routine_func(void*) {
+  co_eventloop(loop, nullptr);
+  return nullptr;
 }
-int main(int argc, char *argv[]) {
-  int cnt = atoi(argv[1]);
+int main(int /*argc*/, char* argv[]) {
+  int cnt = static_cast<int>(strtol(argv[1], nullptr, 10));
 
   std::vector<pthread_t> tid(cnt);
   for (int i = 0; i < cnt; i++) {
-    pthread_create(&tid[i], nullptr, routine_func, 0);
+    pthread_create(&tid[i], nullptr, routine_func, nullptr);
   }
   for (;;) {
     sleep(1);

@@ -12,4 +12,4 @@ inline unsigned long long GetTickUS() {
 
 inline unsigned long long GetTickMS() { return GetTickUS() / 1000; }
 
-} // namespace co
+}  // namespace co

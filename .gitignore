@@ -1,5 +1,7 @@
 README.md
 logs/
+build/
+build-*/
 test/risk/build-asan/
 test/risk/build-tsan/
 docs/superpowers
