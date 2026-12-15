@@ -10,6 +10,7 @@
 
 #include <atomic>
 #include <cerrno>
+#include <climits>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
@@ -1224,6 +1225,52 @@ static void concurrent_worker_threads_hook_and_async() {
   require(completed.load(std::memory_order_relaxed) == kThreads * kIterations);
 }
 
+#if defined(F_FULLFSYNC) || defined(F_NOCACHE) || defined(F_GETPATH) || defined(F_RDADVISE) || \
+    defined(F_SETNOSIGPIPE)
+static void hook_fcntl_darwin_commands() {
+  char path_template[] = "/tmp/libco_fcntl_XXXXXX";
+  int fd = mkstemp(path_template);
+  require(fd >= 0);
+  const char payload[4] = {'a', 'b', 'c', 'd'};
+  require(write(fd, payload, sizeof(payload)) == static_cast<ssize_t>(sizeof(payload)));
+
+#ifdef F_FULLFSYNC
+  require(fcntl(fd, F_FULLFSYNC) == 0);
+#endif
+#ifdef F_BARRIERFSYNC
+  require(fcntl(fd, F_BARRIERFSYNC) == 0);
+#endif
+#ifdef F_NOCACHE
+  require(fcntl(fd, F_NOCACHE, 1) == 0);
+  require(fcntl(fd, F_NOCACHE, 0) == 0);
+#endif
+#ifdef F_RDADVISE
+  struct radvisory adv{};
+  adv.ra_offset = 0;
+  adv.ra_count = static_cast<int>(sizeof(payload));
+  require(fcntl(fd, F_RDADVISE, &adv) == 0);
+#endif
+#ifdef F_GETPATH
+  char resolved[PATH_MAX] = {};
+  require(fcntl(fd, F_GETPATH, resolved) == 0);
+  require(resolved[0] != '\0');
+#endif
+  require(close(fd) == 0);
+  require(unlink(path_template) == 0);
+
+#if defined(F_SETNOSIGPIPE) && defined(F_GETNOSIGPIPE)
+  int fds[2] = {-1, -1};
+  require(pipe(fds) == 0);
+  require(fcntl(fds[1], F_SETNOSIGPIPE, 1) == 0);
+  require(fcntl(fds[1], F_GETNOSIGPIPE) == 1);
+  require(fcntl(fds[1], F_SETNOSIGPIPE, 0) == 0);
+  require(fcntl(fds[1], F_GETNOSIGPIPE) == 0);
+  require(close(fds[0]) == 0);
+  require(close(fds[1]) == 0);
+#endif
+}
+#endif
+
 int main(int argc, char** argv) {
   setvbuf(stdout, nullptr, _IONBF, 0);
   rlimit lim{0, 0};
@@ -1270,6 +1317,11 @@ int main(int argc, char** argv) {
        hook_rejects_stream_rcvlowat},
       {"hook", "setenv/unsetenv/getenv handle null inputs and empty co_set_env_list",
        hook_setenv_null_and_env_list},
+#if defined(F_FULLFSYNC) || defined(F_NOCACHE) || defined(F_GETPATH) || defined(F_RDADVISE) || \
+    defined(F_SETNOSIGPIPE)
+      {"hook", "fcntl forwards Darwin file sync, cache, advice, path, and nosigpipe commands",
+       hook_fcntl_darwin_commands},
+#endif
       {"create", "empty co_create returns EINVAL and uninitialized co_yield_ct throws",
        create_empty_and_yield_uninit},
       {"echo-read", "owned TCP read wait handles already queued data and later EOF",

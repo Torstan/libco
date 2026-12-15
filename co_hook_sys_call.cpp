@@ -406,6 +406,33 @@ int fcntl(int fildes, int cmd, ...) {
 #ifdef F_GET_SEALS
     case F_GET_SEALS:
 #endif
+#ifdef F_FULLFSYNC
+    case F_FULLFSYNC:
+#endif
+#ifdef F_BARRIERFSYNC
+    case F_BARRIERFSYNC:
+#endif
+#ifdef F_FLUSH_DATA
+    case F_FLUSH_DATA:
+#endif
+#ifdef F_CHKCLEAN
+    case F_CHKCLEAN:
+#endif
+#ifdef F_GETNOSIGPIPE
+    case F_GETNOSIGPIPE:
+#endif
+#ifdef F_GETPROTECTIONCLASS
+    case F_GETPROTECTIONCLASS:
+#endif
+#ifdef F_GETPROTECTIONLEVEL
+    case F_GETPROTECTIONLEVEL:
+#endif
+#ifdef F_FREEZE_FS
+    case F_FREEZE_FS:
+#endif
+#ifdef F_THAW_FS
+    case F_THAW_FS:
+#endif
       ret = sys_fcntl()(fildes, cmd);
       break;
     case F_DUPFD:
@@ -429,11 +456,45 @@ int fcntl(int fildes, int cmd, ...) {
 #ifdef F_ADD_SEALS
     case F_ADD_SEALS:
 #endif
+#ifdef F_NOCACHE
+    case F_NOCACHE:
+#endif
+#ifdef F_GLOBAL_NOCACHE
+    case F_GLOBAL_NOCACHE:
+#endif
+#ifdef F_RDAHEAD
+    case F_RDAHEAD:
+#endif
+#ifdef F_NODIRECT
+    case F_NODIRECT:
+#endif
+#ifdef F_SINGLE_WRITER
+    case F_SINGLE_WRITER:
+#endif
+#ifdef F_SETNOSIGPIPE
+    case F_SETNOSIGPIPE:
+#endif
+#ifdef F_SETPROTECTIONCLASS
+    case F_SETPROTECTIONCLASS:
+#endif
+#ifdef F_SETBACKINGSTORE
+    case F_SETBACKINGSTORE:
+#endif
+#ifdef F_TRANSFEREXTENTS
+    case F_TRANSFEREXTENTS:
+#endif
     {
       int arg = va_arg(arg_list, int);
       ret = sys_fcntl()(fildes, cmd, arg);
       break;
     }
+#ifdef F_SETSIZE
+    case F_SETSIZE: {
+      off_t arg = va_arg(arg_list, off_t);
+      ret = sys_fcntl()(fildes, cmd, arg);
+      break;
+    }
+#endif
     case F_GETLK:
     case F_SETLK:
     case F_SETLKW:
@@ -451,6 +512,49 @@ int fcntl(int fildes, int cmd, ...) {
       ret = sys_fcntl()(fildes, cmd, arg);
       break;
     }
+#if defined(F_GETPATH) || defined(F_GETPATH_NOFIRMLINK) || defined(F_PREALLOCATE) ||      \
+    defined(F_RDADVISE) || defined(F_LOG2PHYS) || defined(F_LOG2PHYS_EXT) ||              \
+    defined(F_PUNCHHOLE) || defined(F_TRIM_ACTIVE_FILE) || defined(F_SPECULATIVE_READ) || \
+    defined(F_GETLKPID) || defined(F_SETLKWTIMEOUT) || defined(F_OFD_SETLKWTIMEOUT)
+#ifdef F_GETPATH
+    case F_GETPATH:
+#endif
+#ifdef F_GETPATH_NOFIRMLINK
+    case F_GETPATH_NOFIRMLINK:
+#endif
+#ifdef F_PREALLOCATE
+    case F_PREALLOCATE:
+#endif
+#ifdef F_RDADVISE
+    case F_RDADVISE:
+#endif
+#ifdef F_LOG2PHYS
+    case F_LOG2PHYS:
+#endif
+#ifdef F_LOG2PHYS_EXT
+    case F_LOG2PHYS_EXT:
+#endif
+#ifdef F_PUNCHHOLE
+    case F_PUNCHHOLE:
+#endif
+#ifdef F_TRIM_ACTIVE_FILE
+    case F_TRIM_ACTIVE_FILE:
+#endif
+#ifdef F_SPECULATIVE_READ
+    case F_SPECULATIVE_READ:
+#endif
+#ifdef F_GETLKPID
+    case F_GETLKPID:
+#endif
+#ifdef F_SETLKWTIMEOUT
+    case F_SETLKWTIMEOUT:
+#endif
+#ifdef F_OFD_SETLKWTIMEOUT
+    case F_OFD_SETLKWTIMEOUT:
+#endif
+      ret = sys_fcntl()(fildes, cmd, va_arg(arg_list, void*));
+      break;
+#endif
 #if defined(F_GETOWN_EX) || defined(F_SETOWN_EX)
 #ifdef F_GETOWN_EX
     case F_GETOWN_EX:
