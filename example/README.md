@@ -1,9 +1,11 @@
 # Libco Examples
 
-Build examples from the repository root:
+Build examples from the repository root using legacy Make (outputs under `example/`) or CMake (outputs under `build/`):
 
 ```bash
 make examples
+# or
+make build
 ```
 
 | Binary | Concept | Arguments | Minimal command |
@@ -17,3 +19,8 @@ make examples
 
 For the client and poll examples, start a compatible server first, such as
 `example_echosvr`.
+
+When adapting these examples, follow the `fork()`-before-threads startup order
+in [README.md#process-and-thread-lifecycle](../README.md#process-and-thread-lifecycle).
+On macOS, `example_echosvr` and `example_echocli` use the internal read wait
+documented in [DECISIONS.md#echo-tcp-read-waits-on-macos](../DECISIONS.md#echo-tcp-read-waits-on-macos).

@@ -1,10 +1,14 @@
 # Risk Reproduction Guide
 
-Date: 2026-05-08
+Original snapshot date: 2026-05-08 (Linux x86_64 opt-in risk harness)
 
 This document explains how to reproduce the risks recorded in
-`docs/risk-verification.md`. The reproduction suite is opt-in: the default
-`make check` path does not run these probes.
+[docs/risk-verification.md](risk-verification.md). The reproduction suite is
+opt-in and Linux-oriented: it is separate from the repository's primary
+cross-platform verification gates (`make test` and `make test-sanitizers`; see
+[README.md#test-and-lint](../README.md#test-and-lint) and
+[AGENTS.md#architecture-evidence-and-verification](../AGENTS.md#architecture-evidence-and-verification)).
+The legacy `make check` path does not run these probes.
 
 ## Prerequisites
 
@@ -185,9 +189,9 @@ Interpret statuses as follows:
 any probe reports `confirmed`. A nonzero exit from these targets is therefore
 evidence to inspect the structured records, not by itself a harness failure.
 
-## Current Sandbox Notes
+## Historical Sandbox Notes (2026-05-08)
 
-The current environment has these limitations:
+The 2026-05-08 Linux x86_64 verification sandbox had these limitations:
 
 - Hook syscall probes hit `EPERM` for socket or bind operations.
 - `strace` cannot attach because ptrace is denied.

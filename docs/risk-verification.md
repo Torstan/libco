@@ -1,6 +1,14 @@
 # Risk Verification Ledger
 
-Date: 2026-05-08
+Snapshot date: 2026-05-08 (Linux x86_64 historical ledger)
+
+This table preserves the 2026-05-08 Linux x86_64 risk-probe snapshot and is not
+a live cross-platform status board. For current verification gates (`make test`,
+`make lint`, `make test-sanitizers`), see
+[README.md#test-and-lint](../README.md#test-and-lint) and
+[AGENTS.md#architecture-evidence-and-verification](../AGENTS.md#architecture-evidence-and-verification).
+Reproduction commands and probe status definitions are documented in
+[docs/risk-reproduction.md](risk-reproduction.md).
 
 Status values: `not run`, `confirmed`, `not reproduced`, `needs environment`,
 `documented boundary`, `candidate regression`.
@@ -28,3 +36,7 @@ Status values: `not run`, `confirmed`, `not reproduced`, `needs environment`,
 | P2-RUN-LOOP-CLEANUP | P2 | `run_loop(false)` final cleanup | `make risk-diagnose` | not reproduced | `timeout 30s make risk-diagnose`: `destructed_after_first=3 destructed_after_second=3` |
 | P2-SCHEDULE-THREAD-LOCAL | P2 | `schedule()` thread-local boundary | `make risk-diagnose` | documented boundary | `timeout 30s make risk-diagnose`: cross-thread scheduled task did not run (`ran=0`) |
 | P2-PLATFORM-GUARD | P2 | Platform and ABI guard | manual inspection | documented boundary | Manual inspection: `Makefile`, `CMakeLists.txt`, and `test/risk/Makefile` force `-m64`; no configure-time architecture guard beyond platform-specific linker flags |
+
+## Dated Clarifications
+
+- **2026-12-25 (`P2-PLATFORM-GUARD`):** The row above reflects the 2026-05-08 snapshot. Since commit `a059873` (2026-12-10), `CMakeLists.txt` restricts `-m64` to non-Apple `x86_64`/`amd64` and enables native ARM64 assembly context switching (`internal/coctx_swap.S`), falling back to `USE_UCONTEXT` on other architectures. Legacy `co.mk` still adds `-m64` on non-Darwin and sets `USE_UCONTEXT=1` on Darwin arm64. See [DECISIONS.md#native-arm64-context-switching-and-persistent-fdwatcher](../DECISIONS.md#native-arm64-context-switching-and-persistent-fdwatcher).
