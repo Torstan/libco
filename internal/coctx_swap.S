@@ -1,5 +1,6 @@
 /*
-* Tencent is pleased to support the open source community by making Libco available.
+* Tencent is pleased to support the open source community by making Libco
+available.
 
 * Copyright (C) 2014 THL A29 Limited, a Tencent company. All rights reserved.
 *
@@ -22,6 +23,8 @@
 #endif
 #if defined(__aarch64__)
 .p2align 2
+#elif defined(__x86_64__)
+.p2align 4
 #endif
 coctx_swap:
 
@@ -48,41 +51,63 @@ coctx_swap:
 	ret
 
 #elif defined(__x86_64__)
-	leaq (%rsp),%rax
-    movq %rax, 104(%rdi)
-    movq %rbx, 96(%rdi)
-    movq %rcx, 88(%rdi)
-    movq %rdx, 80(%rdi)
-    movq 0(%rax), %rax
-    movq %rax, 72(%rdi)
-    movq %rsi, 64(%rdi)
-    movq %rdi, 56(%rdi)
-    movq %rbp, 48(%rdi)
-    movq %r8, 40(%rdi)
-    movq %r9, 32(%rdi)
-    movq %r12, 24(%rdi)
-    movq %r13, 16(%rdi)
-    movq %r14, 8(%rdi)
-    movq %r15, (%rdi)
-    xorq %rax, %rax
+    /*
+     * System V AMD64 ABI context switch using a 64-byte stack-top frame
+     * (matches X86ContextFrame in internal/coctx.cpp):
+     *   0x00(%rsp): MXCSR (32-bit)
+     *   0x04(%rsp): x87 FCW (16-bit) + 2-byte pad
+     *   0x08(%rsp): r12
+     *   0x10(%rsp): r13
+     *   0x18(%rsp): r14
+     *   0x20(%rsp): r15
+     *   0x28(%rsp): rbx
+     *   0x30(%rsp): rbp
+     *   0x38(%rsp): return rip (already pushed by `call coctx_swap`)
+     *
+     * Note: Intel CET (IBT/SHSTK) is intentionally not supported by this
+     * assembly path (`.note.gnu.property` is omitted so linkers disable CET);
+     * use `-DUSE_UCONTEXT` on CET-enforced builds.
+     */
+    leaq    -0x38(%rsp), %rsp
+    stmxcsr 0x00(%rsp)
+    fnstcw  0x04(%rsp)
+    movq    %r12, 0x08(%rsp)
+    movq    %r13, 0x10(%rsp)
+    movq    %r14, 0x18(%rsp)
+    movq    %r15, 0x20(%rsp)
+    movq    %rbx, 0x28(%rsp)
+    movq    %rbp, 0x30(%rsp)
+    movq    %rsp, (%rdi)
 
-    movq 48(%rsi), %rbp
-    movq 104(%rsi), %rsp
-    movq (%rsi), %r15
-    movq 8(%rsi), %r14
-    movq 16(%rsi), %r13
-    movq 24(%rsi), %r12
-    movq 32(%rsi), %r9
-    movq 40(%rsi), %r8
-    movq 56(%rsi), %rdi
-    movq 80(%rsi), %rdx
-    movq 88(%rsi), %rcx
-    movq 96(%rsi), %rbx
-    leaq 8(%rsp), %rsp
-    pushq 72(%rsi)
+    movq    (%rsi), %rsp
+    ldmxcsr 0x00(%rsp)
+    fldcw   0x04(%rsp)
+    movq    0x08(%rsp), %r12
+    movq    0x10(%rsp), %r13
+    movq    0x18(%rsp), %r14
+    movq    0x20(%rsp), %r15
+    movq    0x28(%rsp), %rbx
+    movq    0x30(%rsp), %rbp
+    movq    0x38(%rsp), %r8
+    leaq    0x40(%rsp), %rsp
+    jmp     *%r8
+#if !defined( __APPLE__ )
+.size coctx_swap, .-coctx_swap
+#endif
 
-    movq 64(%rsi), %rsi
-	ret
+.globl coctx_trampoline
+#if !defined( __APPLE__ )
+.type  coctx_trampoline, @function
+#endif
+.p2align 4
+coctx_trampoline:
+    movq    %r13, %rdi
+    movq    %r14, %rsi
+    call    *%r12
+    ud2
+#if !defined( __APPLE__ )
+.size coctx_trampoline, .-coctx_trampoline
+#endif
 
 #elif defined(__aarch64__)
     stp x19, x20, [x0, #0]

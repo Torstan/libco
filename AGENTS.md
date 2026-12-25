@@ -167,6 +167,7 @@ ThreadEnv -> RoutineContext / EpollCtx / Timeout
   - [Coroutine-managed priority I/O](DECISIONS.md#coroutine-managed-priority-io) (`MSG_OOB`, `POLLPRI`)
   - [Echo TCP read waits on macOS](DECISIONS.md#echo-tcp-read-waits-on-macos) (`WaitForReadableSocket`)
   - [Native ARM64 context switching and persistent `FdWatcher`](DECISIONS.md#native-arm64-context-switching-and-persistent-fdwatcher) (`coctx_swap.S`, `FdWatcher`, batched kqueue watches)
+  - [Stack-top x86_64 context switching with FP control-word isolation](DECISIONS.md#stack-top-x86_64-context-switching-with-fp-control-word-isolation) (`internal/coctx_swap.S`, `internal/coctx.h/.cpp`)
 - Known implementation and documentation gaps:
   - Legacy Make (`co.mk`) still forces `USE_UCONTEXT=1` on Darwin arm64, whereas CMake builds (`CMakeLists.txt`) use native ARM64 `internal/coctx_swap.S`.
   - `ThreadEnv::EventLoop` still uses wall-clock `GetTickMS()` (`gettimeofday`) and a fixed 1 ms `epoll_ctx_.wait(1)` wait interval.
@@ -175,7 +176,7 @@ ThreadEnv -> RoutineContext / EpollCtx / Timeout
 - Test coverage pointers:
   - Boundary, lifetime, hook, Darwin `fcntl` forwarding, and multi-thread concurrency: `test/test_runtime_boundaries.cpp`
   - Backend failure/rollback paths: `test/test_io_backend.cpp`; connection results: `test/test_connect.cpp`
-  - Public APIs and async: `test/test_public_api.cpp`, `test/test_co_async.cpp`
+  - Public APIs, lifecycle/ABI context isolation, and async: `test/test_public_api.cpp`, `test/test_co_routine.cpp`, `test/test_co_async.cpp`
   - Poll duplicate-fd, `FdWatcher`, and ARM64 FP context switching: `test/test_co_poll.cpp`; opt-in Linux risk probes: `test/risk/`
 - Verification commands:
   - For public-header changes, verify that affected headers compile independently and inspect their transitive includes. For waiting/scheduling changes, exercise completion, cleanup, suspended lifetime, and task-destructor reentrancy paths.

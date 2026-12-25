@@ -34,6 +34,9 @@ struct coctx_t {
 #elif defined(__aarch64__)
   // x19-x30 (12), sp (1), pad (1), d8-d15 (8)
   void* regs[22];
+#elif defined(__x86_64__)
+  // Stack pointer to the 64-byte saved context frame on the coroutine stack.
+  void* sp;
 #else
   void* regs[14];
 #endif
