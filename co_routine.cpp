@@ -19,8 +19,11 @@ available.
 
 #include "co_routine.h"
 
+#include <algorithm>
 #include <cerrno>
+#include <cstddef>
 #include <deque>
+#include <limits>
 #include <memory>
 #include <new>
 #include <stdexcept>
@@ -50,7 +53,16 @@ class ThreadEnvTls {
 };
 
 static thread_local ThreadEnvTls gCoEnvPerThread;
-static constexpr int kDefaultStackSize = 256 * 1024;
+static constexpr size_t kDefaultStackSize = 256 * 1024;
+static constexpr size_t kMinStackSize = 16 * 1024;
+
+static inline void CpuRelax() noexcept {
+#if defined(__x86_64__) || defined(__i386__)
+  __asm__ __volatile__("pause" ::: "memory");
+#elif defined(__aarch64__)
+  __asm__ __volatile__("yield" ::: "memory");
+#endif
+}
 
 struct Coroutine::Impl {
   RoutineContext routine_ctx_;
@@ -67,10 +79,10 @@ struct Coroutine::Impl {
   void* sys_envs_{nullptr};
   std::unique_ptr<StackMem> stack_mem_;
 
-  explicit Impl(std::function<void()>&& func) : func_(std::move(func)) {
-    if (func_) {
-      stack_mem_ = std::make_unique<StackMem>(kDefaultStackSize);
-      routine_ctx_.InitCtx(stack_mem_->GetStackBuffer(), kDefaultStackSize);
+  Impl(std::function<void()>&& func, size_t stack_size) : func_(std::move(func)) {
+    if (stack_size > 0) {
+      stack_mem_ = std::make_unique<StackMem>(stack_size);
+      routine_ctx_.InitCtx(stack_mem_->GetStackBuffer(), stack_size);
     }
   }
 };
@@ -83,6 +95,11 @@ struct ThreadEnv::Impl {
   LinkedList<detail::WaitRecord> ready_;
   std::deque<std::unique_ptr<Task>> pending_tasks_;
   Coroutine* finished_coroutines_{nullptr};
+  Coroutine* coro_pool_{nullptr};
+  size_t coro_pool_count_{0};
+  size_t pool_max_cached_{0};
+  size_t pool_stack_size_{kDefaultStackSize};
+  EventLoopOptions event_loop_options_{};
 };
 
 void Coroutine::EnableHook() { impl_->enable_sys_hook_ = true; }
@@ -101,10 +118,53 @@ int Coroutine::Run() {
   return 0;
 }
 
-Coroutine::Coroutine(std::function<void()>&& func)
-    : impl_(std::make_unique<Impl>(std::move(func))) {}
+Coroutine::Coroutine(std::function<void()>&& func, size_t stack_size)
+    : impl_(std::make_unique<Impl>(std::move(func), stack_size)) {}
 
 Coroutine::~Coroutine() { co_cleanup_sys_envs(impl_->sys_envs_); }
+
+Coroutine* ThreadEnv::AcquireCoroutine(std::function<void()>&& func) {
+  if (Coroutine* pooled = impl_->coro_pool_) {
+    impl_->coro_pool_ = pooled->impl_->finished_next_;
+    --impl_->coro_pool_count_;
+    pooled->impl_->finished_next_ = nullptr;
+    pooled->impl_->owner_ = this;
+    pooled->impl_->caller_ = nullptr;
+    pooled->impl_->waiting_ = nullptr;
+    pooled->impl_->auto_reap_ = false;
+    pooled->impl_->started_ = false;
+    pooled->impl_->ended_ = false;
+    pooled->impl_->is_main_ = false;
+    pooled->impl_->enable_sys_hook_ = false;
+    pooled->impl_->sys_envs_ = nullptr;
+    pooled->impl_->func_ = std::move(func);
+    pooled->impl_->routine_ctx_.InitCtx(pooled->impl_->stack_mem_->GetStackBuffer(),
+                                        pooled->impl_->stack_mem_->GetStackSize());
+    return pooled;
+  }
+  return new Coroutine(std::move(func), impl_->pool_stack_size_);
+}
+
+void ThreadEnv::RecycleOrDelete(Coroutine* co) {
+  std::function<void()> fn;
+  fn.swap(co->impl_->func_);
+  co_cleanup_sys_envs(co->impl_->sys_envs_);
+  co->impl_->sys_envs_ = nullptr;
+  if (impl_->pool_max_cached_ > 0 && impl_->coro_pool_count_ < impl_->pool_max_cached_ &&
+      co->impl_->stack_mem_ && co->impl_->stack_mem_->GetStackSize() == impl_->pool_stack_size_) {
+    co->impl_->caller_ = nullptr;
+    co->impl_->waiting_ = nullptr;
+    co->impl_->auto_reap_ = false;
+    co->impl_->started_ = false;
+    co->impl_->ended_ = false;
+    co->impl_->enable_sys_hook_ = false;
+    co->impl_->finished_next_ = impl_->coro_pool_;
+    impl_->coro_pool_ = co;
+    ++impl_->coro_pool_count_;
+    return;
+  }
+  delete co;
+}
 
 Coroutine* Coroutine::Create(std::function<void()>&& func) {
   if (!func) {
@@ -116,7 +176,7 @@ Coroutine* Coroutine::Create(std::function<void()>&& func) {
       if (errno == 0) errno = ENOMEM;
       return nullptr;
     }
-    return new Coroutine(std::move(func));
+    return ThreadEnv::Current()->AcquireCoroutine(std::move(func));
   } catch (const std::bad_alloc&) {
     errno = ENOMEM;
     return nullptr;
@@ -171,7 +231,8 @@ void Coroutine::Reset() {
   }
   if (impl_->is_main_ || !impl_->stack_mem_) return;
   impl_->started_ = impl_->ended_ = false;
-  impl_->routine_ctx_.InitCtx(impl_->stack_mem_->GetStackBuffer(), kDefaultStackSize);
+  impl_->routine_ctx_.InitCtx(impl_->stack_mem_->GetStackBuffer(),
+                              impl_->stack_mem_->GetStackSize());
 }
 
 void Coroutine::Free() {
@@ -179,19 +240,29 @@ void Coroutine::Free() {
       (impl_->started_ && !impl_->ended_)) {
     throw std::logic_error("cannot free a main, scheduler-owned, running or suspended coroutine");
   }
-  delete this;
+  impl_->owner_->RecycleOrDelete(this);
 }
 
 ThreadEnv::ThreadEnv() : impl_(std::make_unique<Impl>()) {
-  impl_->main_coroutine_ = new Coroutine({});
+  impl_->main_coroutine_ = new Coroutine({}, 0);
   impl_->main_coroutine_->impl_->is_main_ = true;
   impl_->main_coroutine_->impl_->owner_ = this;
   impl_->current_ = impl_->main_coroutine_;
 }
 
+void ThreadEnv::DrainCoroutinePool(size_t target_count) noexcept {
+  while (impl_->coro_pool_count_ > target_count && impl_->coro_pool_) {
+    Coroutine* co = impl_->coro_pool_;
+    impl_->coro_pool_ = co->impl_->finished_next_;
+    --impl_->coro_pool_count_;
+    delete co;
+  }
+}
+
 ThreadEnv::~ThreadEnv() {
   Reap();
   impl_->pending_tasks_.clear();
+  DrainCoroutinePool();
   impl_->current_ = nullptr;
   delete impl_->main_coroutine_;
   impl_->main_coroutine_ = nullptr;
@@ -213,10 +284,59 @@ bool ThreadEnv::Init() {
   }
 }
 
+bool ThreadEnv::ConfigureCoroutinePool(const CoroutinePoolOptions& options) {
+  if (options.stack_size < kMinStackSize ||
+      options.stack_size > std::numeric_limits<size_t>::max() - 15U) {
+    errno = EINVAL;
+    return false;
+  }
+  if (!Init()) {
+    if (errno == 0) errno = ENOMEM;
+    return false;
+  }
+  const size_t aligned_stack = (options.stack_size + 15U) & ~size_t{15};
+  ThreadEnv* env = Current();
+  auto& impl = *env->impl_;
+  impl.pool_max_cached_ = options.max_cached;
+  if (impl.pool_stack_size_ != aligned_stack) {
+    env->DrainCoroutinePool();
+    impl.pool_stack_size_ = aligned_stack;
+  }
+  env->DrainCoroutinePool(impl.pool_max_cached_);
+  const size_t target = std::min(options.prewarm_count, options.max_cached);
+  try {
+    while (impl.coro_pool_count_ < target) {
+      auto* co = new Coroutine({}, aligned_stack);
+      co->impl_->stack_mem_->Prefault();
+      co->impl_->finished_next_ = impl.coro_pool_;
+      impl.coro_pool_ = co;
+      ++impl.coro_pool_count_;
+    }
+  } catch (const std::bad_alloc&) {
+    errno = ENOMEM;
+    return false;
+  }
+  return true;
+}
+
+bool ThreadEnv::SetEventLoopOptions(const EventLoopOptions& options) {
+  if (options.idle_wait_ms < -1 || options.busy_poll_us < 0) {
+    errno = EINVAL;
+    return false;
+  }
+  if (!Init()) {
+    if (errno == 0) errno = ENOMEM;
+    return false;
+  }
+  Current()->impl_->event_loop_options_ = options;
+  return true;
+}
+
 void ThreadEnv::Reap() {
   while (auto* co = impl_->finished_coroutines_) {
     impl_->finished_coroutines_ = co->impl_->finished_next_;
-    delete co;
+    co->impl_->finished_next_ = nullptr;
+    RecycleOrDelete(co);
   }
 }
 
@@ -333,8 +453,26 @@ int co_poll(struct pollfd fds[], nfds_t nfds, int timeout_ms) {
 }
 
 void ThreadEnv::EventLoop(pfn_co_eventloop_t func, void* arg) {
+  unsigned long long idle_since_us = 0;
   for (;;) {
-    int ret = impl_->epoll_ctx_.wait(1);
+    const int idle_wait_ms = impl_->event_loop_options_.idle_wait_ms;
+    const int busy_poll_us = impl_->event_loop_options_.busy_poll_us;
+    int wait_ms = idle_wait_ms;
+    if (!impl_->ready_.empty() || !impl_->pending_tasks_.empty()) {
+      wait_ms = 0;
+    } else {
+      if (idle_wait_ms != 0 && busy_poll_us > 0) {
+        if (idle_since_us == 0 ||
+            GetTickUS() - idle_since_us < static_cast<unsigned long long>(busy_poll_us)) {
+          wait_ms = 0;
+        }
+      }
+      if (!impl_->timers_.empty() && (wait_ms < 0 || wait_ms > 1)) {
+        wait_ms = 1;
+      }
+    }
+
+    int ret = impl_->epoll_ctx_.wait(wait_ms);
     if (ret < 0) {
       if (errno != EINTR) break;
       ret = 0;
@@ -345,14 +483,28 @@ void ThreadEnv::EventLoop(pfn_co_eventloop_t func, void* arg) {
       auto* source = static_cast<detail::IoSource*>(ev.data);
       source->notify(source, ev.events);
     }
-    TimerList expired;
-    impl_->timers_.TakeAll(GetTickMS(), &expired);
-    while (auto* item = expired.pop_head()) {
-      static_cast<detail::WaitTimer*>(item)->waiter_.Complete();
+    bool had_work = (ret > 0);
+    if (!impl_->timers_.empty()) {
+      TimerList expired;
+      impl_->timers_.TakeAll(GetTickMS(), &expired);
+      while (auto* item = expired.pop_head()) {
+        static_cast<detail::WaitTimer*>(item)->waiter_.Complete();
+        had_work = true;
+      }
     }
+    if (!impl_->ready_.empty() || !impl_->pending_tasks_.empty()) had_work = true;
     RunReady();
     Reap();
     if (func && func(arg) == -1) break;
+
+    if (had_work || !impl_->ready_.empty() || !impl_->pending_tasks_.empty()) {
+      idle_since_us = 0;
+    } else if (wait_ms == 0) {
+      if (busy_poll_us > 0 && idle_since_us == 0) {
+        idle_since_us = GetTickUS();
+      }
+      CpuRelax();
+    }
   }
 }
 

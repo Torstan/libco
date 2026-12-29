@@ -137,19 +137,19 @@
       <a class="node" href="#results"><rect x="348" y="45" width="264" height="62"/>
         <text x="480" y="72">Future / Promise · CoCond</text><text class="detail" x="480" y="94">取得结果或等待通知</text></a>
       <a class="node" href="#io"><rect x="670" y="45" width="264" height="62"/>
-        <text x="802" y="72">co_poll · 系统调用 hook · echo</text><text class="detail" x="802" y="94">等待 socket 或其他 fd</text></a>
+        <text x="802" y="72">co::FdWatcher · co_poll · hook</text><text class="detail" x="802" y="94">持久监听或一次性等待 fd</text></a>
       <a class="node key" href="#execution"><rect x="26" y="193" width="264" height="62"/>
-        <text x="158" y="220">ThreadEnv</text><text class="detail" x="158" y="242">任务、就绪、回收队列</text></a>
+        <text x="158" y="220">ThreadEnv</text><text class="detail" x="158" y="242">任务、就绪、回收与本地协程池</text></a>
       <a class="node" href="#results"><rect x="348" y="193" width="264" height="62"/>
         <text x="480" y="220">WaitRecord</text><text class="detail" x="480" y="242">一次挂起、完成和清理</text></a>
       <a class="node" href="#io"><rect x="670" y="193" width="264" height="62"/>
-        <text x="802" y="220">PollWait / 共享后端等待</text><text class="detail" x="802" y="242">预查、注册、回填结果</text></a>
+        <text x="802" y="220">FdWatcher / PollWait</text><text class="detail" x="802" y="242">持久复用或预查、注册、回填</text></a>
       <a class="node" href="#execution"><rect x="26" y="371" width="264" height="60"/>
-        <text x="158" y="397">RoutineContext / 栈</text><text class="detail" x="158" y="418">ucontext 或 x86-64 上下文</text></a>
+        <text x="158" y="397">RoutineContext / 栈</text><text class="detail" x="158" y="418">x86_64 栈顶帧 · ARM64 汇编 · ucontext</text></a>
       <a class="node" href="#results"><rect x="348" y="371" width="264" height="60"/>
-        <text x="480" y="397">Timeout</text><text class="detail" x="480" y="418">保存截止时间，取出到期项</text></a>
+        <text x="480" y="397">Timeout</text><text class="detail" x="480" y="418">单调时钟时间轮与空轮快速跳过</text></a>
       <a class="node" href="#io"><rect x="670" y="371" width="264" height="60"/>
-        <text x="802" y="397">EpollCtx</text><text class="detail" x="802" y="418">fd 注册与就绪缓冲</text></a>
+        <text x="802" y="397">EpollCtx</text><text class="detail" x="802" y="418">一次性与持久 watch · 就绪缓冲</text></a>
       <text class="detail" x="802" y="476">内核 kqueue / epoll</text>
     </svg>
   </div>
@@ -157,13 +157,13 @@
 </figure>
 
 <section id="execution">
-  <h2>ThreadEnv 驱动协程并回收任务</h2>
-  <p>调用者通过 <code>co_create</code> 提供函数和栈选项，通过 <code>Resume</code> 驱动协程。worker 调用 <code>run_loop()</code> 处理当前线程的任务和事件。</p>
+  <h2>ThreadEnv 驱动协程、协程池与事件循环</h2>
+  <p>调用者通过 <code>co_create</code> 创建协程并由 <code>Resume</code> 驱动，可选通过 <code>ThreadEnv::ConfigureCoroutinePool</code> 开启线程本地协程/栈池与页预热，通过 <code>ThreadEnv::SetEventLoopOptions</code> 配置非阻塞或混合忙轮询等待策略。worker 调用 <code>run_loop()</code> 驱动事件循环。</p>
   <figure>
     <ol class="steps">
-      <li><strong>创建入口</strong><code>Coroutine</code> 持有函数、栈和所属环境。</li>
-      <li><strong>切换执行</strong><code>ThreadEnv</code> 维护调用关系，给 <code>RoutineContext::Switch</code> 传入两个上下文。</li>
-      <li><strong>完成回收</strong>任务和析构函数结束后，<code>Resume</code> 在调用者栈上登记，<code>Reap</code> 删除任务协程。</li>
+      <li><strong>创建或复池</strong><code>Coroutine</code> 持有函数、栈和所属环境；开启池化后优先零分配复用本地空闲栈。</li>
+      <li><strong>原生切换</strong><code>ThreadEnv</code> 维护调用关系，经 x86_64 栈顶 64B 帧或 ARM64 原生汇编 <code>coctx_swap</code> 切换。</li>
+      <li><strong>完成回收</strong>任务和析构函数结束后，<code>Resume</code> 在调用者栈上登记，<code>Reap</code> 归还本地池或删除。</li>
     </ol>
     <figcaption>调用者创建的协程由调用者释放。可释放时点是启动前或结束后，且必须在拥有它的线程。</figcaption>
   </figure>
@@ -182,62 +182,62 @@
 </section>
 
 <section id="io">
-  <h2>通用 poll 和 echo 读等待共用后端</h2>
-  <p><code>co_poll</code> 接收 fd、事件掩码和超时，返回就绪数或错误。echo 在自有的非阻塞 TCP socket 返回 <code>EAGAIN</code> 后，等待可读事件再重试。</p>
+  <h2>持久 FdWatcher 与通用 PollWait 共用后端</h2>
+  <p>高频长连接使用 <code>co::FdWatcher</code> 在 <code>EpollCtx</code> 上保持持久监听（无逐次 <code>::poll(0)</code> 预查与过滤器增删，kqueue 变更批量提交至 <code>wait()</code>）；通用 <code>co_poll</code>、hooked <code>poll</code> 与阻塞 hook 重试沿用 <code>PollWait</code> / <code>WaitOnBackend</code>（hook 在 <code>EAGAIN</code> 后跳过冗余 <code>::poll(0)</code>）。</p>
   <figure>
     <div class="frame">
-      <svg class="diagram" viewBox="0 0 960 335" role="img" aria-label="macOS echo 读等待和通用 poll 汇入 WaitOnBackend">
+      <svg class="diagram" viewBox="0 0 960 335" role="img" aria-label="持久 FdWatcher 和通用 poll 共用 EpollCtx 与 WaitRecord">
         <path class="edge" d="M172 93 V164 H322"/>
         <path class="edge conditional" d="M788 93 V164 H638"/>
         <path class="edge" d="M361 206 V228 H157 V244"/>
         <path class="edge" d="M480 206 V244"/>
         <path class="edge" d="M611 272 H671"/>
-        <text class="label" x="233" y="149">EAGAIN 后直接进入</text>
-        <text class="label" x="726" y="149">预查未就绪</text>
-        <text class="label" x="231" y="221">注册 fd</text>
+        <text class="label" x="233" y="149">持久复用，免预查</text>
+        <text class="label" x="726" y="149">预查未就绪或 EAGAIN</text>
+        <text class="label" x="231" y="221">监听/更新</text>
         <text class="label" x="510" y="228">挂起</text>
         <text class="label" x="641" y="260">排队</text>
         <a class="node key" href="#echo"><rect x="26" y="31" width="292" height="62"/>
-          <text x="172" y="58">macOS echo</text><text class="detail" x="172" y="80">WaitForReadableSocket · POLLIN</text></a>
+          <text x="172" y="58">co::FdWatcher</text><text class="detail" x="172" y="80">单读/单写持久监听 · echo 默认路径</text></a>
         <a class="node" href="internal/poll.cpp"><rect x="642" y="31" width="292" height="62"/>
-          <text x="788" y="58">co_poll / hooked poll</text><text class="detail" x="788" y="80">原生预查，已就绪或错误可直接返回</text></a>
+          <text x="788" y="58">co_poll / hooked I/O</text><text class="detail" x="788" y="80">通用预查或 EAGAIN 后直等后端</text></a>
         <a class="node" href="internal/poll.cpp"><rect x="322" y="145" width="316" height="61"/>
-          <text x="480" y="172">WaitOnBackend</text><text class="detail" x="480" y="194">共享注册、回滚和结果回填</text></a>
+          <text x="480" y="172">FdWatcher::Impl / WaitOnBackend</text><text class="detail" x="480" y="194">事件适配、回滚与清理边界</text></a>
         <a class="node" href="internal/io_backend.cpp"><rect x="26" y="244" width="263" height="58"/>
-          <text x="157" y="269">EpollCtx</text><text class="detail" x="157" y="291">kqueue 注册 EVFILT_READ</text></a>
+          <text x="157" y="269">EpollCtx</text><text class="detail" x="157" y="291">epoll / kqueue 一次性与持久 watch</text></a>
         <a class="node" href="internal/wait.h"><rect x="349" y="244" width="262" height="58"/>
-          <text x="480" y="269">WaitRecord</text><text class="detail" x="480" y="291">就绪或到期时完成</text></a>
+          <text x="480" y="269">WaitRecord</text><text class="detail" x="480" y="291">就绪或到期时幂等完成</text></a>
         <a class="node" href="co_routine.cpp"><rect x="671" y="244" width="263" height="58"/>
-          <text x="802" y="269">ThreadEnv</text><text class="detail" x="802" y="291">先清理注册，再恢复协程</text></a>
+          <text x="802" y="269">ThreadEnv</text><text class="detail" x="802" y="291">先收集批次与清理，再恢复协程</text></a>
       </svg>
     </div>
-    <figcaption>macOS echo 的 kqueue 注册会检查当前就绪状态。数据在 <code>EAGAIN</code> 和注册之间到达时，也能触发读事件。</figcaption>
+    <figcaption>所有等待路径共享同一批处理顺序：收集完整 I/O 批次 → 处理到期定时器 → 解除等待源 → 统一恢复就绪协程。</figcaption>
   </figure>
-  <p><code>EpollCtx</code> 通过 <code>kevent</code> 或 <code>epoll_ctl</code> 注册 fd。<code>ThreadEnv</code> 取出完整 I/O 批次，事件适配器和到期定时器完成等待，恢复前再解除注册。部分注册失败会回滚，撤销失败的后端记录停止派发。<a href="internal/io_backend.cpp">平台后端</a> · <a href="test/test_io_backend.cpp">回滚测试</a></p>
-  <p>通用等待支持重复 fd 归并和定时。echo 的读等待在 macOS 之外调用 <code>co_poll</code>。<a href="DECISIONS.md#echo-tcp-read-waits-on-macos">适用条件</a> · <a href="test/test_runtime_boundaries.cpp">读就绪与 EOF 测试</a></p>
+  <p><code>EpollCtx</code> 通过 <code>kevent</code> 或 <code>epoll_ctl</code> 管理监听；部分注册失败会回滚，撤销失败的后端记录停止派发。<a href="internal/io_backend.cpp">平台后端</a> · <a href="test/test_io_backend.cpp">回滚测试</a> · <a href="DECISIONS.md#native-arm64-context-switching-and-persistent-fdwatcher">FdWatcher 决策</a></p>
 </section>
 
 <section id="hooks">
-  <h2>系统调用 hook 管理 fd 元数据和重试</h2>
-  <p>启用 hook 的协程可通过 POSIX <code>connect</code>、<code>read</code>、<code>write</code> 和 <code>poll</code> 进入适配层。它通过真实 libc 函数执行系统调用，按 fd 的用户标志、超时与调用结果选择重试或返回。</p>
+  <h2>系统调用 hook 无锁元数据表与重试</h2>
+  <p>启用 hook 的协程可通过 POSIX <code>connect</code>、<code>read</code>、<code>write</code>、<code>recv</code>、<code>send</code> 和 <code>poll</code> 进入适配层。它通过真实 libc 函数执行系统调用，按 fd 元数据决定旁路、拒绝或协程挂起重试。</p>
   <dl>
-    <dt>注册与更新</dt><dd><code>socket</code>、<code>co_accept</code> 建立 fd 元数据，<code>fcntl</code> 和 <code>setsockopt</code> 更新标志与超时，<code>close</code> 负责清理。</dd>
-    <dt>阻塞等待</dt><dd>适配层在 mutex 下复制 fd 元数据，释放锁后进入 I/O 等待。<code>connect</code> 通过就绪后读取 <code>SO_ERROR</code> 确认连接结果。</dd>
+    <dt>扁平原子元数据</dt><dd>静态 16B <code>FdHookSlot</code>（<code>read_word</code>/<code>write_word</code> 原子字）替代堆对象；数据面 <code>read</code>/<code>write</code>/<code>recv</code>/<code>send</code> 单次 <code>acquire</code> 无锁读取，零堆分配、零跨核互斥锁争抢。</dd>
+    <dt>分片写与选项缓存</dt><dd><code>socket</code>、<code>co_accept</code>、<code>fcntl</code>、<code>setsockopt</code> 与 <code>close</code> 经 64 路缓存行对齐分片锁串行更新，并缓存 <code>SO_TYPE</code> 与 <code>SO_RCVLOWAT</code>（即使关闭 hook 也会更新已注册 fd 的低水位缓存）。</dd>
+    <dt>直入后端等待</dt><dd>流式读/写与 <code>sendto</code> 在非阻塞尝试返回 <code>EAGAIN</code> 后跳过冗余 <code>::poll(0)</code> 直入 <code>WaitOnBackend</code>；<code>connect</code> 就绪后读 <code>SO_ERROR</code> 确认结果。</dd>
     <dt>协程环境</dt><dd>托管变量由协程自己的环境状态处理，其余变量访问 libc 环境。</dd>
   </dl>
-  <p><a href="co_hook_sys_call.cpp">系统调用适配源码</a> · <a href="internal/hook_state.h">环境状态</a> · <a href="README.md#compatibility-notes">兼容性约定</a></p>
+  <p><a href="co_hook_sys_call.cpp">系统调用适配源码</a> · <a href="internal/hook_state.h">环境状态</a> · <a href="DECISIONS.md#low-latency-runtime-pool-monotonic-eventloop-and-lock-free-hook-table">Phase 1 决策</a></p>
 </section>
 
 <section id="echo">
   <h2>echo worker 在所属线程完成收发</h2>
-  <p>压测客户端为每条 TCP 连接创建一个协程。服务端的接受协程按轮转把连接 fd 交给 worker。worker 的定时协程领取待分配 fd，并把 fd 交给该线程的空闲协程。</p>
+  <p>客户端为每条 TCP 连接建立独立协程并记录线程本地无竞争延迟直方图；服务端接受协程将新连接派发给 worker，经非阻塞管道即时唤醒并交由常驻协程池处理。</p>
   <figure>
     <ol class="steps">
-      <li><strong>客户端发出请求</strong><code>WriteAll</code> 发送 8 字节，随后读取回显。</li>
-      <li><strong>服务端收发</strong><code>read</code> 取得数据，<code>WriteAll</code> 原样返回。</li>
-      <li><strong>客户端记录完成</strong>累计取得 8 字节时增加成功计数，同一连接继续下一轮。</li>
+      <li><strong>客户端发包计时</strong>通过持久 <code>FdWatcher</code>（或 <code>--hook-blocking</code>）发送 8 字节并读取完整回包。</li>
+      <li><strong>服务端零抖动回显</strong>常驻协程池读取并原样回写；空闲栈耗尽时由结束连接的协程直接接管排队 fd。</li>
+      <li><strong>校验与汇总</strong>核验 8 字节回包一致，采样单调时钟 RTT 并输出 QPS、avg、p50、p99、p99.9、p99.99、max。</li>
     </ol>
-    <figcaption>遇到 <code>EAGAIN</code> 时，读等待交给 <code>WaitForReadableSocket</code>，需要等待可写时使用 <code>co_poll</code>。</figcaption>
+    <figcaption>默认路径采用持久化 <code>co::FdWatcher</code>，支持 <code>--busy-poll-us</code> / <code>--idle-wait-ms</code> 调优与 <code>--hook-blocking</code> 对照。</figcaption>
   </figure>
   <p><a href="example/example_echocli.cpp">客户端</a> · <a href="example/example_echosvr.cpp">服务端</a> · <a href="example/README.md">启动参数</a> · <a href="docs/runtime-architecture.md">运行时证据索引</a></p>
 </section>

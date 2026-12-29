@@ -50,9 +50,9 @@ This repository has **no separate spec or issue store**; durable project context
   thread's own `ThreadEnv` and create/run coroutines there. A single-threaded
   application may use its main thread as the execution thread.
 - All `fork()` calls must precede worker-thread creation. Merely avoiding
-  coroutine initialization before `fork()` is insufficient: `close()` and
-  `fcntl()` can acquire the global fd metadata mutex even when hooks are disabled
-  and no coroutine environment exists.
+  coroutine initialization before `fork()` is insufficient: `close()`, `fcntl()`,
+  and `setsockopt(SO_RCVLOWAT)` can acquire the hook fd metadata striped locks
+  even when hooks are disabled and no coroutine environment exists.
 - Once any thread has initialized a coroutine environment, `fork()` is unsupported
   throughout that process. Disabling hooks, finishing coroutines, or terminating
   worker threads does not restore fork support.
@@ -76,7 +76,7 @@ when a concrete requirement justifies them.
 | Module | Files | Responsibility and boundary |
 | --- | --- | --- |
 | `Coroutine` | `co_routine.h/.cpp` | Represents one execution and owns its function, stack, execution flags, and environment association. Keep Context, stack allocation, and main-coroutine flags in the private `Impl`; delegate resume/yield transitions to `ThreadEnv`. |
-| `ThreadEnv` | `co_routine.h/.cpp` | Owns the current coroutine, call relationships, task/ready/completion queues, timers, and I/O backend. Centralizes resume, yield, wait completion, event-loop driving, and reclamation. Queue state and ordering belong to its implementation. |
+| `ThreadEnv` | `co_routine.h/.cpp` | Owns the current coroutine, call relationships, task/ready/completion queues, optional per-thread coroutine pool (`ConfigureCoroutinePool`), `EventLoopOptions` (`SetEventLoopOptions`), timers, and I/O backend. Centralizes resume, yield, wait completion, event-loop driving, and reclamation. Queue state and ordering belong to its implementation. |
 | `ThreadWorker` | `thread_worker.h/.cpp` | Drives the current thread's environment through the existing `run_loop()` entry. Holds no separate Context pointer, coroutine state, or scheduling queues. |
 | `Future` / `Promise` | `co_future.h` | Owns one result or exception and its lifetime. Uses `WaitRecord` to suspend or complete a wait; must not manipulate Context chains, stacks, backend events, or execution queues. |
 | `CoCond` | `co_cond.h/.cpp` | Owns condition waiters and notification order. Keep waiter nodes, timer records, and list operations in the implementation; expose `Signal`, `Broadcast`, and `Timedwait`. |
@@ -84,10 +84,10 @@ when a concrete requirement justifies them.
 | `WaitRecord` | `internal/wait.h`, implementation in `co_routine.cpp` | Coordinates one suspension, idempotent completion, and cleanup before resumption. Keep queue links private and accessible only to the authorized runtime and list implementation. |
 | poll semantics | `internal/poll.h/.cpp` | `PollWait` serves `co_poll` and hooked `poll`. `FdWatcher` provides persistent single-reader/single-writer waiting over `EpollCtx` without per-wait `::poll(0)` probes or filter churn. On macOS, `WaitForReadableSocket` takes an echo socket directly to the shared backend wait after `read` returns `EAGAIN`. The module owns fd merging, registration/rollback, result mapping, and result counting. |
 | I/O backend | `internal/io_backend.h/.cpp` | `EpollCtx` owns one kernel queue and its registration/result storage, including both one-shot (`add`/`del`) and persistent (`watchAttach`/`watchUpdate`/`watchDetach`) watches. Hide epoll/kqueue details behind poll event masks and opaque payloads. Do not place timers or coroutine ready queues here. |
-| Timers | `internal/timer_queue.h` | `Timeout` owns deadlines and time-wheel placement. `TakeAll` returns only expired items and retains future deadlines internally; `Remove` encapsulates unlinking. No platform events or coroutine resumption logic. |
+| Timers | `internal/timer_queue.h` | `Timeout` owns deadlines, time-wheel placement, and `active_count_` (`empty()` fast path). `TakeAll` returns only expired items and retains future deadlines internally; `Remove` encapsulates unlinking. No platform events or coroutine resumption logic. |
 | Event adapters | `internal/event.h` | `IoSource` and `WaitTimer` translate I/O readiness and timer expiry into wait completion. Keep this coordination outside the backend and pure timer implementation. |
 | Context / stack | `internal/context.h/.cpp`, `internal/coctx.h/.cpp`, `internal/coctx_swap.S`, `internal/stack.h` | Saves/restores platform execution state and provides stack RAII. The execution layer explicitly supplies both sides of `RoutineContext::Switch`; Context must not read Worker or scheduler state. |
-| System-call hooks | `co_hook_sys_call.cpp`, `internal/hook_state.h` | Adapts native calls to coroutine behavior. Owns real-function resolution, retry rules, and fd metadata synchronization. Copy/update metadata under the mutex; do not retain borrowed entries after unlocking or suspend while holding the lock. |
+| System-call hooks | `co_hook_sys_call.cpp`, `internal/hook_state.h` | Adapts native calls to coroutine behavior. Owns real-function resolution, retry rules (skipping redundant `::poll(0)` after `EAGAIN` via `detail::PollWait`), and fd metadata synchronization via a flat lock-free-read atomic table (`read_word`/`write_word`) + 64-way striped write mutexes with cached `SO_TYPE` and `SO_RCVLOWAT`. Never retain borrowed entries or suspend while holding a lock. |
 
 ## Dependencies and Public Header Boundaries
 
@@ -168,11 +168,11 @@ ThreadEnv -> RoutineContext / EpollCtx / Timeout
   - [Echo TCP read waits on macOS](DECISIONS.md#echo-tcp-read-waits-on-macos) (`WaitForReadableSocket`)
   - [Native ARM64 context switching and persistent `FdWatcher`](DECISIONS.md#native-arm64-context-switching-and-persistent-fdwatcher) (`coctx_swap.S`, `FdWatcher`, batched kqueue watches)
   - [Stack-top x86_64 context switching with FP control-word isolation](DECISIONS.md#stack-top-x86_64-context-switching-with-fp-control-word-isolation) (`internal/coctx_swap.S`, `internal/coctx.h/.cpp`)
+  - [Low-latency runtime pool, monotonic EventLoop, and lock-free hook table](DECISIONS.md#low-latency-runtime-pool-monotonic-eventloop-and-lock-free-hook-table) (`ConfigureCoroutinePool`, `SetEventLoopOptions`, monotonic `GetTickNS`/`GetTickUS`/`GetTickMS`, empty-timer fast path, flat atomic hook fd table, `FdWatcher` echo migration)
 - Known implementation and documentation gaps:
   - Legacy Make (`co.mk`) still forces `USE_UCONTEXT=1` on Darwin arm64, whereas CMake builds (`CMakeLists.txt`) use native ARM64 `internal/coctx_swap.S`.
-  - `ThreadEnv::EventLoop` still uses wall-clock `GetTickMS()` (`gettimeofday`) and a fixed 1 ms `epoll_ctx_.wait(1)` wait interval.
+  - When timers are armed, `ThreadEnv::EventLoop` still clamps waiting to 1 ms because `Timeout` uses a flat 60,000-slot (~960 KiB) timing wheel without an O(1) next-deadline query (Phase 2 candidate).
   - Allocation-failure paths are not exhaustively covered beyond existing boundary tests.
-  - [architecture.html](architecture.html) lags behind commit `a059873`: it still labels context switching as `ucontext 或 x86-64 上下文` and does not yet depict `FdWatcher`.
 - Test coverage pointers:
   - Boundary, lifetime, hook, Darwin `fcntl` forwarding, and multi-thread concurrency: `test/test_runtime_boundaries.cpp`
   - Backend failure/rollback paths: `test/test_io_backend.cpp`; connection results: `test/test_connect.cpp`

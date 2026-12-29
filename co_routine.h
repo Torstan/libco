@@ -22,6 +22,7 @@ available.
 #include <sys/poll.h>
 #include <sys/socket.h>
 
+#include <cstddef>
 #include <functional>
 #include <memory>
 #include <stdexcept>
@@ -65,7 +66,7 @@ class Coroutine {
   bool IsHookEnabled() const;
 
  private:
-  Coroutine(std::function<void()>&& func);
+  Coroutine(std::function<void()>&& func, size_t stack_size);
   ~Coroutine();
 
   struct Impl;
@@ -77,17 +78,33 @@ class Coroutine {
   friend class detail::WaitRecord;
 };
 
+struct CoroutinePoolOptions {
+  size_t max_cached{0};
+  size_t prewarm_count{0};
+  size_t stack_size{256 * 1024};
+};
+
+struct EventLoopOptions {
+  int idle_wait_ms{1};
+  int busy_poll_us{0};
+};
+
 // ThreadEnv - per-thread coroutine environment (epoll + scheduler state)
 class ThreadEnv {
  public:
   static ThreadEnv* Current();
   static bool Init();
+  static bool ConfigureCoroutinePool(const CoroutinePoolOptions& options);
+  static bool SetEventLoopOptions(const EventLoopOptions& options);
 
  private:
   ThreadEnv();
   ~ThreadEnv();
   struct Impl;
   std::unique_ptr<Impl> impl_;
+  Coroutine* AcquireCoroutine(std::function<void()>&& func);
+  void RecycleOrDelete(Coroutine* co);
+  void DrainCoroutinePool(size_t target_count = 0) noexcept;
   void Resume(Coroutine& co);
   void Yield(Coroutine& co);
   void RunTasks();

@@ -36,6 +36,10 @@ void* operator new(std::size_t size) {
   if (void* p = std::malloc(size ? size : 1)) return p;
   throw std::bad_alloc();
 }
+void* operator new(std::size_t size, const std::nothrow_t&) noexcept {
+  if (reject_allocations) return nullptr;
+  return std::malloc(size ? size : 1);
+}
 void operator delete(void* p) noexcept {
   if (p && p == watched) {
     if (p == co::co_self()) _exit(77);
@@ -997,8 +1001,265 @@ static void hook_rejects_stream_rcvlowat() {
     require(recvfrom(fd, buf, 0, 0, nullptr, nullptr) == 0);
     require(recv(fd, buf, 1, MSG_DONTWAIT) == 1 && buf[0] == 'A');
   });
+
+  // Lowering SO_RCVLOWAT back to 1 (even while hooks are disabled) restores managed reads.
+  int default_lowat = 1;
+  require(setsockopt(fd, SOL_SOCKET, SO_RCVLOWAT, &default_lowat, sizeof(default_lowat)) == 0);
+  require(write(peer, "B", 1) == 1);
+  require(recv(fd, buf, 1, MSG_PEEK) == 1 && buf[0] == 'B');
+  run_hooked_without_yield([&] { require(read(fd, buf, 1) == 1 && buf[0] == 'B'); });
+
   close(fd);
   close(peer);
+}
+
+static void hook_flat_fd_table_zero_alloc() {
+  run_hooked_without_yield([] {
+    reject_allocations = true;
+    int fd = socket(AF_UNIX, SOCK_STREAM, 0);
+    reject_allocations = false;
+    require(fd >= 0);
+    require(close(fd) == 0);
+  });
+}
+
+static void coroutine_pool_zero_alloc_and_isolation() {
+  const char* env_names[] = {"LIBCO_POOL_ENV"};
+  co::co_set_env_list(env_names, 1);
+
+  errno = 0;
+  require(!co::ThreadEnv::ConfigureCoroutinePool({4, 4, 1024}) && errno == EINVAL);
+  errno = 0;
+  require(!co::ThreadEnv::ConfigureCoroutinePool({4, 4, ~size_t{0}}) && errno == EINVAL);
+  require(co::ThreadEnv::ConfigureCoroutinePool({4, 4, 64 * 1024}));
+
+  co::Coroutine* first_co = nullptr;
+  {
+    auto* c = co::co_create([&] {
+      first_co = co::co_self();
+      co::co_enable_hook_sys();
+      require(setenv("LIBCO_POOL_ENV", "dirty", 1) == 0);
+      co::co_yield_ct();
+    });
+    require(c != nullptr);
+    co::co_resume(c);
+    // Suspended pooled coroutine must still reject Reset and Free.
+    bool rejected = false;
+    try {
+      c->Reset();
+    } catch (const std::logic_error&) {
+      rejected = true;
+    }
+    require(rejected);
+    rejected = false;
+    try {
+      co::co_free(c);
+    } catch (const std::logic_error&) {
+      rejected = true;
+    }
+    require(rejected);
+    co::co_resume(c);
+    c->Reset();
+    co::co_resume(c);
+    co::co_resume(c);
+    co::co_free(c);
+  }
+  require(first_co != nullptr);
+
+  // Subsequent create/resume/free must reuse pooled coroutine with zero heap allocations and clean
+  // state (hook flag and sys_envs reset). Keep lambda capture <= 1 pointer to stay within
+  // std::function SBO across standard libraries.
+  struct PoolCheckState {
+    int runs{0};
+    bool hook_leaked{false};
+    bool env_leaked{false};
+    co::Coroutine* reused_co{nullptr};
+  } state;
+  for (int i = 0; i < 50; ++i) {
+    reject_allocations = true;
+    auto* c = co::co_create([&state] {
+      if (state.reused_co == nullptr) state.reused_co = co::co_self();
+      if (co::co_is_enable_sys_hook()) state.hook_leaked = true;
+      co::co_enable_hook_sys();
+      if (getenv("LIBCO_POOL_ENV") != nullptr) state.env_leaked = true;
+      ++state.runs;
+    });
+    require(c != nullptr);
+    co::co_resume(c);
+    co::co_free(c);
+    reject_allocations = false;
+  }
+  require(state.runs == 50 && state.reused_co == first_co && !state.hook_leaked &&
+          !state.env_leaked);
+
+  // Scheduled task execution reuses pooled coroutine without allocating in RunTasks/Reap.
+  int task_runs = 0;
+  auto task = co::make_task([&] {
+    watched = co::co_self();
+    ++task_runs;
+  });
+  co::schedule(std::move(task));
+  co::ThreadWorker worker(0);
+  reject_allocations = true;
+  worker.run_loop(false);
+  reject_allocations = false;
+  require(task_runs == 1 && deletions == 0);
+
+  // Suspending task destructor still keeps its stack alive and recycles cleanly when finished.
+  struct PooledSuspendingTask : co::Task {
+    bool& destroyed;
+    explicit PooledSuspendingTask(bool& d) : destroyed(d) {}
+    void run() override {}
+    ~PooledSuspendingTask() override {
+      require(co::co_poll(nullptr, 0, 5) == 0);
+      destroyed = true;
+    }
+  };
+  bool destroyed = false;
+  co::schedule(std::make_unique<PooledSuspendingTask>(destroyed));
+  worker.run_loop(false);
+  require(!destroyed);
+  co::co_eventloop(stop_when_done, &destroyed);
+  require(destroyed);
+
+  // Shrinking pool capacity to 0 frees cached coroutines cleanly.
+  require(co::ThreadEnv::ConfigureCoroutinePool({0, 0, 256 * 1024}));
+  require(deletions == 1);
+}
+
+static void eventloop_options_and_empty_timer_fastpath() {
+  errno = 0;
+  require(!co::ThreadEnv::SetEventLoopOptions({-2, 0}) && errno == EINVAL);
+  errno = 0;
+  require(!co::ThreadEnv::SetEventLoopOptions({1, -1}) && errno == EINVAL);
+
+  const auto ns1 = co::GetTickNS();
+  const auto us1 = co::GetTickUS();
+  const auto ms1 = co::GetTickMS();
+  require(ns1 > 0 && us1 > 0 && ms1 > 0);
+
+  // Pure non-blocking event loop must not sleep 1 ms per idle tick.
+  require(co::ThreadEnv::SetEventLoopOptions({0, 0}));
+  int ticks = 0;
+  const auto start_ms = co::GetTickMS();
+  co::co_eventloop(
+      [](void* arg) {
+        int* count = static_cast<int*>(arg);
+        return ++(*count) >= 50 ? -1 : 0;
+      },
+      &ticks);
+  const auto elapsed_ms = co::GetTickMS() - start_ms;
+  require(ticks == 50 && elapsed_ms < 30);
+
+  // Infinite idle_wait_ms (-1) must still wake immediately on pre-queued ready waiters,
+  // scheduled tasks, and armed timers without deadlocking.
+  require(co::ThreadEnv::SetEventLoopOptions({-1, 0}));
+  {
+    co::Promise<int> p;
+    auto f = p.get_future();
+    bool future_done = false;
+    auto* waiter = co::co_create([&] {
+      require(f.get() == 99);
+      future_done = true;
+    });
+    co::co_resume(waiter);
+    require(!future_done);
+    p.set_value(99);  // Pre-queues waiter into ready_ before co_eventloop enters wait().
+    co::co_eventloop(stop_when_done, &future_done);
+    require(future_done);
+    co::co_free(waiter);
+
+    bool timer_done = false;
+    auto* sleeper = co::co_create([&] {
+      require(co::co_poll(nullptr, 0, 5) == 0);
+      timer_done = true;
+    });
+    co::co_resume(sleeper);
+    require(!timer_done);
+    co::co_eventloop(stop_when_done, &timer_done);
+    require(timer_done);
+    co::co_free(sleeper);
+  }
+
+  // Hybrid busy-poll wakes I/O waiters cleanly and falls back to idle_wait_ms when quiet.
+  require(co::ThreadEnv::SetEventLoopOptions({1, 200}));
+  int p[2];
+  require(pipe(p) == 0);
+  bool read_ok = false;
+  auto* reader = co::co_create([&] {
+    pollfd pf{p[0], POLLIN, 0};
+    require(co::co_poll(&pf, 1, 500) == 1 && (pf.revents & POLLIN) != 0);
+    char ch = 0;
+    require(read(p[0], &ch, 1) == 1 && ch == 'k');
+    read_ok = true;
+  });
+  co::co_resume(reader);
+  require(!read_ok);
+  require(write(p[1], "k", 1) == 1);
+  co::co_eventloop(stop_when_done, &read_ok);
+  require(read_ok);
+  co::co_free(reader);
+  close(p[0]);
+  close(p[1]);
+
+  // Empty timer wheel tracks emptiness and fast-forwards cursor without scanning stale slots.
+  co::Timeout timers;
+  co::TimerList expired;
+  require(timers.empty());
+  const auto now = co::GetTickMS();
+  co::TimerItem item;
+  const auto later = now + 100000;
+  item.expire_time_ms = later + 5;
+  require(timers.AddItem(&item, later) == 0);
+  require(!timers.empty());
+  timers.TakeAll(later + 4, &expired);
+  require(expired.empty() && !timers.empty());
+  timers.TakeAll(later + 5, &expired);
+  require(expired.pop_head() == &item && expired.empty() && timers.empty());
+
+  require(co::GetTickNS() >= ns1);
+}
+
+static void hook_atomic_table_concurrent_stress() {
+  constexpr int kThreads = 4;
+  constexpr int kRounds = 120;
+  std::atomic<int> completed{0};
+  std::vector<std::thread> threads;
+  threads.reserve(kThreads);
+
+  for (int t = 0; t < kThreads; ++t) {
+    threads.emplace_back([&completed] {
+      for (int r = 0; r < kRounds; ++r) {
+        int cfd = -1;
+        int sfd = -1;
+        bool done = false;
+        auto* co = co::co_create([&] {
+          co::co_enable_hook_sys();
+          make_hooked_connected_pair(cfd, sfd);
+          int lowat = 2;
+          require(setsockopt(cfd, SOL_SOCKET, SO_RCVLOWAT, &lowat, sizeof(lowat)) == 0);
+          char ch = 0;
+          require(read(cfd, &ch, 1) == -1 && errno == EOPNOTSUPP);
+          lowat = 1;
+          require(setsockopt(cfd, SOL_SOCKET, SO_RCVLOWAT, &lowat, sizeof(lowat)) == 0);
+          const char out = 'z';
+          require(write(sfd, &out, 1) == 1);
+          require(read(cfd, &ch, 1) == 1 && ch == 'z');
+          require(fcntl(cfd, F_GETFL, 0) >= 0);
+          require(close(cfd) == 0);
+          require(close(sfd) == 0);
+          done = true;
+        });
+        require(co != nullptr);
+        co::co_resume(co);
+        require(done);
+        co::co_free(co);
+      }
+      completed.fetch_add(1, std::memory_order_relaxed);
+    });
+  }
+  for (auto& th : threads) th.join();
+  require(completed.load(std::memory_order_relaxed) == kThreads);
 }
 static void future_single_waiter() {
   co::Promise<int> p;
@@ -1315,6 +1576,14 @@ int main(int argc, char** argv) {
 #endif
       {"hook", "coroutine-managed stream reads reject SO_RCVLOWAT above one",
        hook_rejects_stream_rcvlowat},
+      {"hook", "hooked socket registration and close do not allocate heap memory",
+       hook_flat_fd_table_zero_alloc},
+      {"pool", "coroutine pool reuses stacks without allocation and isolates state",
+       coroutine_pool_zero_alloc_and_isolation},
+      {"eventloop", "eventloop options support busy-poll and empty timer fast path",
+       eventloop_options_and_empty_timer_fastpath},
+      {"concurrency", "atomic hook fd table handles concurrent I/O and option updates",
+       hook_atomic_table_concurrent_stress},
       {"hook", "setenv/unsetenv/getenv handle null inputs and empty co_set_env_list",
        hook_setenv_null_and_env_list},
 #if defined(F_FULLFSYNC) || defined(F_NOCACHE) || defined(F_GETPATH) || defined(F_RDADVISE) || \

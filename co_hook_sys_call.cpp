@@ -29,8 +29,10 @@ available.
 #include <unistd.h>
 
 #include <algorithm>
+#include <atomic>
 #include <climits>
 #include <cstddef>
+#include <cstdint>
 #include <cstring>
 #include <mutex>
 #include <new>
@@ -45,15 +47,56 @@ available.
 
 using namespace co;
 
-struct rpchook_t {
-  int user_flag;
-  struct timeval read_timeout;
-  struct timeval write_timeout;
+static constexpr int kMaxHookFdCount = 102400;
+static constexpr size_t kHookLockStripes = 64;
+static constexpr int32_t kDefaultHookTimeoutMs = 1000;
+
+static constexpr uint64_t kTimeoutMask = 0xFFFFFFFFULL;
+static constexpr uint64_t kFlagActive = 1ULL << 32;
+static constexpr uint64_t kFlagUserNonblock = 1ULL << 33;
+static constexpr uint64_t kFlagIsStream = 1ULL << 34;
+static constexpr uint64_t kFlagRcvlowatGt1 = 1ULL << 35;
+
+// Flat lock-free-read per-fd metadata table.
+// read_word packs: bits 0..31 read_timeout_ms (int32_t), active, user_nonblock, is_stream,
+// rcvlowat_gt1.
+// write_word packs: bits 0..31 write_timeout_ms (int32_t), active, user_nonblock.
+struct FdHookSlot {
+  std::atomic<uint64_t> read_word{0};
+  std::atomic<uint64_t> write_word{0};
 };
 
-static constexpr int kMaxHookFdCount = 102400;
-static rpchook_t* g_rpchook_socket_fd[kMaxHookFdCount] = {};
-static std::mutex g_hook_fd_mutex;
+struct alignas(64) HookLockStripe {
+  std::mutex mu;
+};
+
+static FdHookSlot g_hook_fds[kMaxHookFdCount];
+static HookLockStripe g_hook_fd_locks[kHookLockStripes];
+
+static inline std::mutex& lock_for_fd(int fd) {
+  return g_hook_fd_locks[static_cast<size_t>(fd) & (kHookLockStripes - 1)].mu;
+}
+
+static inline uint64_t pack_read_word(int32_t read_timeout_ms, bool active, bool user_nonblock,
+                                      bool is_stream, bool rcvlowat_gt1) {
+  uint64_t w = static_cast<uint64_t>(static_cast<uint32_t>(read_timeout_ms));
+  if (active) w |= kFlagActive;
+  if (user_nonblock) w |= kFlagUserNonblock;
+  if (is_stream) w |= kFlagIsStream;
+  if (rcvlowat_gt1) w |= kFlagRcvlowatGt1;
+  return w;
+}
+
+static inline uint64_t pack_write_word(int32_t write_timeout_ms, bool active, bool user_nonblock) {
+  uint64_t w = static_cast<uint64_t>(static_cast<uint32_t>(write_timeout_ms));
+  if (active) w |= kFlagActive;
+  if (user_nonblock) w |= kFlagUserNonblock;
+  return w;
+}
+
+static inline int32_t unpack_timeout_ms(uint64_t word) {
+  return static_cast<int32_t>(static_cast<uint32_t>(word & kTimeoutMask));
+}
 
 #define DEFINE_SYS_FN(name)                                                                     \
   static decltype(&::name) g_sys_##name = /* NOLINT(bugprone-throwing-static-initialization) */ \
@@ -79,40 +122,81 @@ DEFINE_SYS_FN(setenv)
 DEFINE_SYS_FN(unsetenv)
 DEFINE_SYS_FN(getenv)
 
-// Only use a borrowed entry while holding g_hook_fd_mutex.
-static rpchook_t* get_by_fd_locked(int fd) {
-  return fd >= 0 && fd < kMaxHookFdCount ? g_rpchook_socket_fd[fd] : nullptr;
-}
-
-static bool snapshot_by_fd(int fd, rpchook_t* snapshot) {
-  std::lock_guard<std::mutex> lock(g_hook_fd_mutex);
-  rpchook_t* entry = get_by_fd_locked(fd);
-  if (!entry) return false;
-  *snapshot = *entry;
+static inline bool load_read_word(int fd, uint64_t* out) {
+  if (fd < 0 || fd >= kMaxHookFdCount) return false;
+  uint64_t w = g_hook_fds[fd].read_word.load(std::memory_order_acquire);
+  if ((w & kFlagActive) == 0) return false;
+  *out = w;
   return true;
 }
 
-static int register_hooked_fd(int fd, int parent_fd = -1) {
-  rpchook_t state{};
-  state.read_timeout.tv_sec = state.write_timeout.tv_sec = 1;
-  rpchook_t parent{};
-  if (parent_fd >= 0 && snapshot_by_fd(parent_fd, &parent)) {
-    state.read_timeout = parent.read_timeout;
-    state.write_timeout = parent.write_timeout;
-  }
-  rpchook_t* entry =
-      (fd >= 0 && fd < kMaxHookFdCount) ? new (std::nothrow) rpchook_t(state) : nullptr;
-  if (!entry) {
+static inline bool load_write_word(int fd, uint64_t* out) {
+  if (fd < 0 || fd >= kMaxHookFdCount) return false;
+  uint64_t w = g_hook_fds[fd].write_word.load(std::memory_order_acquire);
+  if ((w & kFlagActive) == 0) return false;
+  *out = w;
+  return true;
+}
+
+static int get_sock_int(int fd, int opt, int fallback) {
+  int val = fallback;
+  socklen_t len = sizeof(val);
+  return getsockopt(fd, SOL_SOCKET, opt, &val, &len) == 0 ? val : fallback;
+}
+
+static int register_hooked_fd(int fd, int parent_fd = -1, int known_sock_type = -1) {
+  if (fd < 0 || fd >= kMaxHookFdCount) {
     sys_close()(fd);
     errno = ENOMEM;
     return -1;
   }
-  {
-    std::lock_guard<std::mutex> lock(g_hook_fd_mutex);
-    delete g_rpchook_socket_fd[fd];
-    g_rpchook_socket_fd[fd] = entry;
+
+  int32_t read_timeout_ms = kDefaultHookTimeoutMs;
+  int32_t write_timeout_ms = kDefaultHookTimeoutMs;
+  bool is_stream = false;
+  bool rcvlowat_gt1 = false;
+
+  if (known_sock_type >= 0) {
+    int base_type = known_sock_type;
+#ifdef SOCK_NONBLOCK
+    base_type &= ~SOCK_NONBLOCK;
+#endif
+#ifdef SOCK_CLOEXEC
+    base_type &= ~SOCK_CLOEXEC;
+#endif
+    is_stream = (base_type == SOCK_STREAM);
+    rcvlowat_gt1 = false;
+  } else {
+    uint64_t parent_read = 0;
+    uint64_t parent_write = 0;
+    if (parent_fd >= 0 && load_read_word(parent_fd, &parent_read) &&
+        load_write_word(parent_fd, &parent_write)) {
+      read_timeout_ms = unpack_timeout_ms(parent_read);
+      write_timeout_ms = unpack_timeout_ms(parent_write);
+      is_stream = (parent_read & kFlagIsStream) != 0;
+      rcvlowat_gt1 = (parent_read & kFlagRcvlowatGt1) != 0;
+    } else {
+      is_stream = (get_sock_int(fd, SO_TYPE, 0) == SOCK_STREAM);
+      rcvlowat_gt1 = is_stream && (get_sock_int(fd, SO_RCVLOWAT, 1) > 1);
+    }
   }
-  fcntl(fd, F_SETFL, sys_fcntl()(fd, F_GETFL, 0));
+
+  {
+    std::lock_guard<std::mutex> lock(lock_for_fd(fd));
+    int orig_fl = sys_fcntl()(fd, F_GETFL, 0);
+    bool user_nonblock = (orig_fl >= 0) && ((orig_fl & O_NONBLOCK) != 0);
+    if (orig_fl >= 0) {
+      int target_fl = co_is_enable_sys_hook() ? (orig_fl | O_NONBLOCK) : orig_fl;
+      if (target_fl != orig_fl) {
+        (void)sys_fcntl()(fd, F_SETFL, target_fl);
+      }
+    }
+    g_hook_fds[fd].write_word.store(pack_write_word(write_timeout_ms, true, user_nonblock),
+                                    std::memory_order_release);
+    g_hook_fds[fd].read_word.store(
+        pack_read_word(read_timeout_ms, true, user_nonblock, is_stream, rcvlowat_gt1),
+        std::memory_order_release);
+  }
   return fd;
 }
 
@@ -126,9 +210,14 @@ static inline int timeval_to_ms(const struct timeval& timeout) {
   return total > INT_MAX ? INT_MAX : static_cast<int>(total);
 }
 
-static inline bool should_bypass_hook(int fd, rpchook_t* snapshot) {
-  return !co_is_enable_sys_hook() || !snapshot_by_fd(fd, snapshot) ||
-         (snapshot->user_flag & O_NONBLOCK);
+static inline bool should_bypass_read(int fd, uint64_t* read_word) {
+  return !co_is_enable_sys_hook() || !load_read_word(fd, read_word) ||
+         ((*read_word & kFlagUserNonblock) != 0);
+}
+
+static inline bool should_bypass_write(int fd, uint64_t* write_word) {
+  return !co_is_enable_sys_hook() || !load_write_word(fd, write_word) ||
+         ((*write_word & kFlagUserNonblock) != 0);
 }
 
 static inline bool should_bypass_recv_flags(int flags) {
@@ -144,10 +233,14 @@ static int wait_for_fd(int fd, short events, int timeout_ms) {
   return poll(&pf, 1, timeout_ms);
 }
 
-static int get_sock_int(int fd, int opt, int fallback) {
-  int val = fallback;
-  socklen_t len = sizeof(val);
-  return getsockopt(fd, SOL_SOCKET, opt, &val, &len) == 0 ? val : fallback;
+static int already_eagain_probe(struct pollfd* /*fds*/, nfds_t /*nfds*/, int /*timeout*/) {
+  return 0;
+}
+
+static int wait_for_fd_after_eagain(int fd, short events, int timeout_ms) {
+  struct pollfd pf{fd, events, 0};
+  if (timeout_ms == 0) return sys_poll()(&pf, 1, 0);
+  return co::detail::PollWait(&pf, 1, timeout_ms, already_eagain_probe);
 }
 
 static bool remaining_timeout_ms(unsigned long long deadline, int* wait_ms) {
@@ -166,6 +259,7 @@ static ssize_t read_with_retry(int fd, int timeout_ms, bool nonblocking_read_onc
   bool has_deadline = false;
   int wait_ms = timeout_ms;
   bool need_wait = !nonblocking_read_once;
+  bool tried_once = false;
   for (;;) {
     bool timed_out = false;
     if (need_wait) {
@@ -173,7 +267,8 @@ static ssize_t read_with_retry(int fd, int timeout_ms, bool nonblocking_read_onc
         deadline = GetTickMS() + static_cast<unsigned long long>(timeout_ms);
         has_deadline = true;
       }
-      int poll_ret = wait_for_fd(fd, POLLIN | POLLERR | POLLHUP, wait_ms);
+      int poll_ret = tried_once ? wait_for_fd_after_eagain(fd, POLLIN | POLLERR | POLLHUP, wait_ms)
+                                : wait_for_fd(fd, POLLIN | POLLERR | POLLHUP, wait_ms);
       if (poll_ret < 0) return -1;
       timed_out = (poll_ret == 0);
       if (timed_out && !nonblocking_read_once) {
@@ -181,6 +276,7 @@ static ssize_t read_with_retry(int fd, int timeout_ms, bool nonblocking_read_onc
         return -1;
       }
     }
+    tried_once = true;
     ssize_t ret = read_once();
     if (ret >= 0 || (errno != EAGAIN && errno != EWOULDBLOCK)) return ret;
     if (timed_out || (has_deadline && !remaining_timeout_ms(deadline, &wait_ms))) {
@@ -192,14 +288,15 @@ static ssize_t read_with_retry(int fd, int timeout_ms, bool nonblocking_read_onc
 }
 
 template <typename RecvOnce>
-static ssize_t recv_with_hook(int fd, size_t length, int flags, int timeout_ms,
+static ssize_t recv_with_hook(int fd, size_t length, int flags, uint64_t read_word,
                               RecvOnce recv_once) {
-  if ((flags & (MSG_WAITALL | MSG_OOB)) || (length != 0 && get_sock_int(fd, SO_RCVLOWAT, 1) > 1 &&
-                                            get_sock_int(fd, SO_TYPE, 0) == SOCK_STREAM)) {
+  if ((flags & (MSG_WAITALL | MSG_OOB)) ||
+      (length != 0 && (read_word & kFlagIsStream) != 0 && (read_word & kFlagRcvlowatGt1) != 0)) {
     errno = EOPNOTSUPP;
     return -1;
   }
-  return read_with_retry(fd, timeout_ms, true, [&] { return recv_once(flags | MSG_DONTWAIT); });
+  return read_with_retry(fd, unpack_timeout_ms(read_word), true,
+                         [&] { return recv_once(flags | MSG_DONTWAIT); });
 }
 
 template <typename WriteOnce>
@@ -212,7 +309,7 @@ static ssize_t write_with_retry(int fd, const void* buffer, size_t length, int t
   }
   if (ret > 0) written += ret;
   while (written < length) {
-    int poll_ret = wait_for_fd(fd, POLLOUT | POLLERR | POLLHUP, timeout_ms);
+    int poll_ret = wait_for_fd_after_eagain(fd, POLLOUT | POLLERR | POLLHUP, timeout_ms);
     if (poll_ret <= 0) {
       if (poll_ret == 0) errno = EAGAIN;
       return written > 0 ? static_cast<ssize_t>(written) : -1;
@@ -227,7 +324,7 @@ static ssize_t write_with_retry(int fd, const void* buffer, size_t length, int t
 int socket(int domain, int type, int protocol) {
   if (!co_is_enable_sys_hook()) return sys_socket()(domain, type, protocol);
   int fd = sys_socket()(domain, type, protocol);
-  return fd < 0 ? fd : register_hooked_fd(fd);
+  return fd < 0 ? fd : register_hooked_fd(fd, -1, type);
 }
 
 namespace co {
@@ -240,8 +337,8 @@ int co_accept(int fd, struct sockaddr* addr, socklen_t* len) {
 int connect(int fd, const struct sockaddr* address, socklen_t address_len) {
   if (!co_is_enable_sys_hook()) return sys_connect()(fd, address, address_len);
   int ret = sys_connect()(fd, address, address_len);
-  rpchook_t state{};
-  if (!snapshot_by_fd(fd, &state) || (state.user_flag & O_NONBLOCK) ||
+  uint64_t read_word = 0;
+  if (!load_read_word(fd, &read_word) || (read_word & kFlagUserNonblock) != 0 ||
       !(ret < 0 && errno == EINPROGRESS)) {
     return ret;
   }
@@ -270,45 +367,43 @@ int connect(int fd, const struct sockaddr* address, socklen_t address_len) {
 
 int close(int fd) {
   // Descriptor metadata must be retired even when coroutine hooks are disabled.
-  {
-    std::lock_guard<std::mutex> lock(g_hook_fd_mutex);
-    if (fd >= 0 && fd < kMaxHookFdCount) {
-      delete g_rpchook_socket_fd[fd];
-      g_rpchook_socket_fd[fd] = nullptr;
-    }
+  if (fd >= 0 && fd < kMaxHookFdCount) {
+    std::lock_guard<std::mutex> lock(lock_for_fd(fd));
+    g_hook_fds[fd].read_word.store(0, std::memory_order_release);
+    g_hook_fds[fd].write_word.store(0, std::memory_order_release);
   }
   return sys_close()(fd);
 }
 
 ssize_t read(int fd, void* buf, size_t nbyte) {
-  rpchook_t snapshot{};
-  if (should_bypass_hook(fd, &snapshot) || nbyte == 0) {
+  uint64_t read_word = 0;
+  if (should_bypass_read(fd, &read_word) || nbyte == 0) {
     return sys_read()(fd, buf, nbyte);
   }
-  int timeout = timeval_to_ms(snapshot.read_timeout);
-  if (get_sock_int(fd, SO_TYPE, 0) == SOCK_STREAM) {
-    return recv_with_hook(fd, nbyte, 0, timeout,
+  if ((read_word & kFlagIsStream) != 0) {
+    return recv_with_hook(fd, nbyte, 0, read_word,
                           [&](int flags) { return sys_recv()(fd, buf, nbyte, flags); });
   }
-  return read_with_retry(fd, timeout, false, [&] { return sys_read()(fd, buf, nbyte); });
+  return read_with_retry(fd, unpack_timeout_ms(read_word), false,
+                         [&] { return sys_read()(fd, buf, nbyte); });
 }
 
 ssize_t write(int fd, const void* buf, size_t nbyte) {
-  rpchook_t snapshot{};
-  if (should_bypass_hook(fd, &snapshot)) return sys_write()(fd, buf, nbyte);
-  return write_with_retry(fd, buf, nbyte, timeval_to_ms(snapshot.write_timeout),
+  uint64_t write_word = 0;
+  if (should_bypass_write(fd, &write_word)) return sys_write()(fd, buf, nbyte);
+  return write_with_retry(fd, buf, nbyte, unpack_timeout_ms(write_word),
                           [&](const char* p, size_t n) { return sys_write()(fd, p, n); });
 }
 
 ssize_t sendto(int socket, const void* message, size_t length, int flags,
                const struct sockaddr* dest_addr, socklen_t dest_len) {
-  rpchook_t snapshot{};
-  if ((flags & MSG_DONTWAIT) || should_bypass_hook(socket, &snapshot)) {
+  uint64_t write_word = 0;
+  if ((flags & MSG_DONTWAIT) || should_bypass_write(socket, &write_word)) {
     return sys_sendto()(socket, message, length, flags, dest_addr, dest_len);
   }
   ssize_t ret = sys_sendto()(socket, message, length, flags, dest_addr, dest_len);
   if (ret < 0 && (errno == EAGAIN || errno == EWOULDBLOCK)) {
-    wait_for_fd(socket, POLLOUT | POLLERR | POLLHUP, timeval_to_ms(snapshot.write_timeout));
+    wait_for_fd_after_eagain(socket, POLLOUT | POLLERR | POLLHUP, unpack_timeout_ms(write_word));
     ret = sys_sendto()(socket, message, length, flags, dest_addr, dest_len);
   }
   return ret;
@@ -316,30 +411,30 @@ ssize_t sendto(int socket, const void* message, size_t length, int flags,
 
 ssize_t recvfrom(int socket, void* buffer, size_t length, int flags, struct sockaddr* address,
                  socklen_t* address_len) {
-  rpchook_t snapshot{};
-  if (should_bypass_recv_flags(flags) || should_bypass_hook(socket, &snapshot)) {
+  uint64_t read_word = 0;
+  if (should_bypass_recv_flags(flags) || should_bypass_read(socket, &read_word)) {
     return sys_recvfrom()(socket, buffer, length, flags, address, address_len);
   }
-  return recv_with_hook(socket, length, flags, timeval_to_ms(snapshot.read_timeout), [&](int f) {
+  return recv_with_hook(socket, length, flags, read_word, [&](int f) {
     return sys_recvfrom()(socket, buffer, length, f, address, address_len);
   });
 }
 
 ssize_t send(int socket, const void* buffer, size_t length, int flags) {
-  rpchook_t snapshot{};
-  if ((flags & MSG_DONTWAIT) || should_bypass_hook(socket, &snapshot)) {
+  uint64_t write_word = 0;
+  if ((flags & MSG_DONTWAIT) || should_bypass_write(socket, &write_word)) {
     return sys_send()(socket, buffer, length, flags);
   }
-  return write_with_retry(socket, buffer, length, timeval_to_ms(snapshot.write_timeout),
+  return write_with_retry(socket, buffer, length, unpack_timeout_ms(write_word),
                           [&](const char* p, size_t n) { return sys_send()(socket, p, n, flags); });
 }
 
 ssize_t recv(int socket, void* buffer, size_t length, int flags) {
-  rpchook_t snapshot{};
-  if (should_bypass_recv_flags(flags) || should_bypass_hook(socket, &snapshot)) {
+  uint64_t read_word = 0;
+  if (should_bypass_recv_flags(flags) || should_bypass_read(socket, &read_word)) {
     return sys_recv()(socket, buffer, length, flags);
   }
-  return recv_with_hook(socket, length, flags, timeval_to_ms(snapshot.read_timeout),
+  return recv_with_hook(socket, length, flags, read_word,
                         [&](int f) { return sys_recv()(socket, buffer, length, f); });
 }
 
@@ -351,18 +446,40 @@ int poll(struct pollfd fds[], nfds_t nfds, int timeout) {
 }
 
 int setsockopt(int fd, int level, int option_name, const void* option_value, socklen_t option_len) {
-  if (!co_is_enable_sys_hook()) {
+  const bool hook_enabled = co_is_enable_sys_hook();
+  const bool track_lowat = (level == SOL_SOCKET && option_name == SO_RCVLOWAT);
+  const bool track_timeo = hook_enabled && level == SOL_SOCKET &&
+                           (option_name == SO_RCVTIMEO || option_name == SO_SNDTIMEO);
+  if ((!track_lowat && !track_timeo) || fd < 0 || fd >= kMaxHookFdCount) {
     return sys_setsockopt()(fd, level, option_name, option_value, option_len);
   }
   // Serialize the native update with its cached value and metadata retirement.
-  std::lock_guard<std::mutex> lock(g_hook_fd_mutex);
+  std::lock_guard<std::mutex> lock(lock_for_fd(fd));
   int ret = sys_setsockopt()(fd, level, option_name, option_value, option_len);
   if (ret != 0) return ret;
-  rpchook_t* lp = get_by_fd_locked(fd);
-  if (lp && level == SOL_SOCKET && option_value && option_len >= sizeof(struct timeval) &&
-      (option_name == SO_RCVTIMEO || option_name == SO_SNDTIMEO)) {
-    std::memcpy(option_name == SO_RCVTIMEO ? &lp->read_timeout : &lp->write_timeout, option_value,
-                sizeof(struct timeval));
+  uint64_t rw = g_hook_fds[fd].read_word.load(std::memory_order_relaxed);
+  if ((rw & kFlagActive) == 0 || !option_value) return ret;
+  if (track_lowat && option_len >= sizeof(int)) {
+    int lowat = 0;
+    std::memcpy(&lowat, option_value, sizeof(int));
+    if (lowat > 1) {
+      rw |= kFlagRcvlowatGt1;
+    } else {
+      rw &= ~kFlagRcvlowatGt1;
+    }
+    g_hook_fds[fd].read_word.store(rw, std::memory_order_release);
+  } else if (track_timeo && option_len >= sizeof(struct timeval)) {
+    struct timeval tv{};
+    std::memcpy(&tv, option_value, sizeof(struct timeval));
+    const int32_t ms = timeval_to_ms(tv);
+    if (option_name == SO_RCVTIMEO) {
+      rw = (rw & ~kTimeoutMask) | static_cast<uint64_t>(static_cast<uint32_t>(ms));
+      g_hook_fds[fd].read_word.store(rw, std::memory_order_release);
+    } else {
+      uint64_t ww = g_hook_fds[fd].write_word.load(std::memory_order_relaxed);
+      ww = (ww & ~kTimeoutMask) | static_cast<uint64_t>(static_cast<uint32_t>(ms));
+      g_hook_fds[fd].write_word.store(ww, std::memory_order_release);
+    }
   }
   return ret;
 }
@@ -377,19 +494,41 @@ int fcntl(int fildes, int cmd, ...) {
   int ret = -1;
   switch (cmd) {
     case F_GETFL: {
-      std::lock_guard<std::mutex> lock(g_hook_fd_mutex);
-      rpchook_t* hook = get_by_fd_locked(fildes);
-      ret = sys_fcntl()(fildes, F_GETFL);
-      if (ret >= 0 && hook && !(hook->user_flag & O_NONBLOCK)) ret &= ~O_NONBLOCK;
+      if (fildes < kMaxHookFdCount) {
+        std::lock_guard<std::mutex> lock(lock_for_fd(fildes));
+        uint64_t rw = g_hook_fds[fildes].read_word.load(std::memory_order_relaxed);
+        ret = sys_fcntl()(fildes, F_GETFL);
+        if (ret >= 0 && (rw & kFlagActive) != 0 && (rw & kFlagUserNonblock) == 0) {
+          ret &= ~O_NONBLOCK;
+        }
+      } else {
+        ret = sys_fcntl()(fildes, F_GETFL);
+      }
       break;
     }
     case F_SETFL: {
       int param = va_arg(arg_list, int);
-      std::lock_guard<std::mutex> lock(g_hook_fd_mutex);
-      rpchook_t* hook = get_by_fd_locked(fildes);
-      int flag = (co_is_enable_sys_hook() && hook) ? (param | O_NONBLOCK) : param;
-      ret = sys_fcntl()(fildes, F_SETFL, flag);
-      if (ret == 0 && hook) hook->user_flag = param;
+      if (fildes < kMaxHookFdCount) {
+        std::lock_guard<std::mutex> lock(lock_for_fd(fildes));
+        uint64_t rw = g_hook_fds[fildes].read_word.load(std::memory_order_relaxed);
+        const bool active = (rw & kFlagActive) != 0;
+        int flag = (co_is_enable_sys_hook() && active) ? (param | O_NONBLOCK) : param;
+        ret = sys_fcntl()(fildes, F_SETFL, flag);
+        if (ret == 0 && active) {
+          uint64_t ww = g_hook_fds[fildes].write_word.load(std::memory_order_relaxed);
+          if (param & O_NONBLOCK) {
+            rw |= kFlagUserNonblock;
+            ww |= kFlagUserNonblock;
+          } else {
+            rw &= ~kFlagUserNonblock;
+            ww &= ~kFlagUserNonblock;
+          }
+          g_hook_fds[fildes].write_word.store(ww, std::memory_order_release);
+          g_hook_fds[fildes].read_word.store(rw, std::memory_order_release);
+        }
+      } else {
+        ret = sys_fcntl()(fildes, F_SETFL, param);
+      }
       break;
     }
     case F_GETFD:

@@ -12,8 +12,8 @@ exposes C++ classes such as `co::Coroutine`, `co::CoCond`, `co::Future`,
 
 | Area | Main headers | Main names |
 | --- | --- | --- |
-| Coroutine lifecycle | `co_routine.h` | `co_create`, `co_resume`, `co_yield_ct`, `co_free`, `co::Coroutine` |
-| Event loop and polling | `co_routine.h` | `co_poll`, `co_eventloop`, `co::FdWatcher`, hooked `poll` |
+| Coroutine lifecycle | `co_routine.h` | `co_create`, `co_resume`, `co_yield_ct`, `co_free`, `co::Coroutine`, `co::ThreadEnv::ConfigureCoroutinePool` |
+| Event loop and polling | `co_routine.h` | `co_poll`, `co_eventloop`, `co::FdWatcher`, `co::ThreadEnv::SetEventLoopOptions`, hooked `poll` |
 | Socket hooks | `co_routine.h` | `co_enable_hook_sys`, `co_disable_hook_sys`, `co_set_env_list`, `co_accept` |
 | Conditions | `co_cond.h` | `co::CoCond::Signal`, `Broadcast`, `Timedwait` |
 | Async tasks | `co_async.h`, `co_future.h` | `co::async`, `co::Future`, `co::Promise` |
@@ -40,9 +40,10 @@ coroutine or scheduling APIs. Disabling hooks, finishing coroutines, or
 terminating worker threads does not restore fork support.
 
 Avoiding coroutine initialization alone is not sufficient to make a later
-multi-threaded `fork()` safe: `close()` and `fcntl()` can acquire the global fd
-metadata mutex even when hooks are disabled and no coroutine environment exists.
-A child could inherit a locked mutex whose owning thread no longer exists.
+multi-threaded `fork()` safe: `close()`, `fcntl()`, and `setsockopt(SO_RCVLOWAT)`
+can acquire the hook fd metadata locks even when hooks are disabled and no
+coroutine environment exists. A child could inherit a locked mutex whose owning
+thread no longer exists.
 
 Applications are responsible for following this startup order. Libco does not
 detect violations or recover inherited runtime state after an unsupported fork.
@@ -126,7 +127,8 @@ it demonstrates, and a minimal command.
 | --- | --- |
 | Stackful coroutine create/resume/yield | Implemented and tested |
 | Coroutine-aware `poll` and socket hooks | Implemented and covered by examples/tests |
-| Persistent per-thread `co::FdWatcher` | Implemented and tested by `test/test_co_poll.cpp` |
+| Persistent per-thread `co::FdWatcher` | Implemented and tested by `test/test_co_poll.cpp`; used by echo examples |
+| Thread-local coroutine pool & busy-poll `EventLoopOptions` | Implemented (`ThreadEnv::ConfigureCoroutinePool`, `SetEventLoopOptions`) and tested by `test/test_runtime_boundaries.cpp` |
 | Native ARM64 assembly context switch | Implemented in CMake builds (`co.mk` still uses `ucontext` on Darwin arm64) |
 | Duplicate fd behavior in hooked `poll` | Tested by `test/test_co_poll.cpp` |
 | Coroutine condition primitive | Implemented and demonstrated by `example_cond` |
