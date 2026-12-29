@@ -18,7 +18,7 @@ namespace co {
 
 namespace {
 
-constexpr nfds_t kStackPollItemCount = 2;
+constexpr nfds_t kStackPollItemCount = 16;
 
 int DupFdCloseOnExec(int fd) {
   int dup_fd = -1;
@@ -41,10 +41,10 @@ int DupFdCloseOnExec(int fd) {
 struct PollState;
 
 struct PollItem : detail::IoSource {
-  PollState* state{nullptr};
-  int registered_fd{-1};
-  bool owns_fd{false};
-  short revents{0};
+  PollState* state;
+  int registered_fd;
+  bool owns_fd;
+  short revents;
 };
 
 struct PollState {
@@ -64,6 +64,13 @@ struct PollState {
       heap_items.resize(nfds);
       items = heap_items.data();
     }
+    for (nfds_t i = 0; i < nfds; ++i) {
+      items[i].notify = OnIoEvent;
+      items[i].state = this;
+      items[i].registered_fd = -1;
+      items[i].owns_fd = false;
+      items[i].revents = 0;
+    }
     wait.SetCleanup([](void* arg) noexcept { static_cast<PollState*>(arg)->Detach(); }, this);
   }
 
@@ -82,8 +89,6 @@ struct PollState {
   bool Register() {
     for (nfds_t i = 0; i < nfds; ++i) {
       PollItem& item = items[i];
-      item.state = this;
-      item.notify = OnIoEvent;
       if (fds[i].fd < 0) continue;
 
       IoEvent ev{fds[i].events, &item};
@@ -169,6 +174,17 @@ int PollInner(struct pollfd fds[], nfds_t nfds, int timeout, detail::PollFunc po
   return WaitOnBackend(fds, nfds, timeout);
 }
 
+int ExpandMergedRevents(struct pollfd fds[], nfds_t nfds, const struct pollfd merged[],
+                        const nfds_t merged_idx[]) {
+  int ret = 0;
+  constexpr short kAlways = POLLERR | POLLHUP | POLLNVAL;
+  for (nfds_t i = 0; i < nfds; ++i) {
+    fds[i].revents = merged[merged_idx[i]].revents & (fds[i].events | kAlways);
+    if (fds[i].revents) ++ret;
+  }
+  return ret;
+}
+
 }  // namespace
 
 bool detail::WaitForReadableSocket(int fd) {
@@ -182,6 +198,45 @@ bool detail::WaitForReadableSocket(int fd) {
 
 int detail::PollWait(struct pollfd fds[], nfds_t nfds, int timeout_ms, PollFunc poll_func) {
   if (nfds <= 1) return PollInner(fds, nfds, timeout_ms, poll_func);
+
+  if (nfds <= kStackPollItemCount) {
+    bool has_duplicate = false;
+    for (nfds_t i = 0; i < nfds && !has_duplicate; ++i) {
+      if (fds[i].fd < 0) continue;
+      for (nfds_t j = i + 1; j < nfds; ++j) {
+        if (fds[j].fd == fds[i].fd) {
+          has_duplicate = true;
+          break;
+        }
+      }
+    }
+    if (!has_duplicate) return PollInner(fds, nfds, timeout_ms, poll_func);
+
+    pollfd merged[kStackPollItemCount];
+    nfds_t merged_idx[kStackPollItemCount];
+    nfds_t merged_cnt = 0;
+    for (nfds_t i = 0; i < nfds; ++i) {
+      fds[i].revents = 0;
+      nfds_t idx = merged_cnt;
+      if (fds[i].fd >= 0) {
+        for (nfds_t k = 0; k < merged_cnt; ++k) {
+          if (merged[k].fd == fds[i].fd) {
+            idx = k;
+            break;
+          }
+        }
+      }
+      if (idx == merged_cnt) {
+        merged[merged_cnt++] = {fds[i].fd, fds[i].events, 0};
+      } else {
+        merged[idx].events |= fds[i].events;
+      }
+      merged_idx[i] = idx;
+    }
+    int ret = PollInner(merged, merged_cnt, timeout_ms, poll_func);
+    if (ret <= 0) return ret;
+    return ExpandMergedRevents(fds, nfds, merged, merged_idx);
+  }
 
   std::vector<pollfd> merged;
   std::vector<nfds_t> merged_idx;
@@ -210,14 +265,7 @@ int detail::PollWait(struct pollfd fds[], nfds_t nfds, int timeout_ms, PollFunc 
 
   int ret = PollInner(merged.data(), merged.size(), timeout_ms, poll_func);
   if (ret <= 0) return ret;
-
-  ret = 0;
-  constexpr short kAlways = POLLERR | POLLHUP | POLLNVAL;
-  for (nfds_t i = 0; i < nfds; ++i) {
-    fds[i].revents = merged[merged_idx[i]].revents & (fds[i].events | kAlways);
-    if (fds[i].revents) ++ret;
-  }
-  return ret;
+  return ExpandMergedRevents(fds, nfds, merged.data(), merged_idx.data());
 }
 
 struct FdWatcher::Impl : detail::IoSource {

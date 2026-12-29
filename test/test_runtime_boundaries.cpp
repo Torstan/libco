@@ -983,6 +983,114 @@ static void poll_rejects_priority_wait() {
   close(p[1]);
 }
 
+static void poll_multi_fd_zero_alloc() {
+  int p1[2];
+  int p2[2];
+  require(pipe(p1) == 0);
+  require(pipe(p2) == 0);
+  require(co::ThreadEnv::Init());
+  run_one_event_batch();  // Warm up EpollCtx's one-time event buffer before rejecting allocs.
+
+  // 1. Immediate-ready distinct and duplicate multi-fd co_poll (<= 16 fds) allocate 0 bytes.
+  require(write(p1[1], "a", 1) == 1);
+  run_hooked_without_yield([&] {
+    pollfd distinct[3] = {{p1[0], POLLIN, 0}, {p2[0], POLLIN, 0}, {-1, POLLIN, POLLIN}};
+    reject_allocations = true;
+    int n = co::co_poll(distinct, 3, 500);
+    reject_allocations = false;
+    require(n == 1 && (distinct[0].revents & POLLIN) != 0 && distinct[1].revents == 0 &&
+            distinct[2].revents == 0);
+
+    pollfd dup_fds[4] = {
+        {p1[0], POLLIN, 0},
+        {p1[0], POLLIN, 0},
+        {p2[0], POLLIN, 0},
+        {-1, POLLIN, POLLIN},
+    };
+    reject_allocations = true;
+    n = co::co_poll(dup_fds, 4, 500);
+    reject_allocations = false;
+    require(n == 2 && (dup_fds[0].revents & POLLIN) != 0 && (dup_fds[1].revents & POLLIN) != 0 &&
+            dup_fds[2].revents == 0 && dup_fds[3].revents == 0);
+  });
+  char ch = 0;
+  require(read(p1[0], &ch, 1) == 1 && ch == 'a');
+
+  // 2. Suspended WaitOnBackend with 4 entries uses stack_items (0 heap allocations in PollState).
+  bool neg_timeout_done = false;
+  auto* neg_co = co::co_create([&] {
+    pollfd disabled[4] = {
+        {-1, POLLIN, POLLIN},
+        {-1, POLLIN, POLLIN},
+        {-1, POLLIN, POLLIN},
+        {-1, POLLIN, POLLIN},
+    };
+    reject_allocations = true;
+    int n = co::co_poll(disabled, 4, 5);
+    reject_allocations = false;
+    require(n == 0 && disabled[0].revents == 0 && disabled[1].revents == 0 &&
+            disabled[2].revents == 0 && disabled[3].revents == 0);
+    neg_timeout_done = true;
+  });
+  co::co_resume(neg_co);
+  co::co_eventloop(stop_when_done, &neg_timeout_done);
+  require(neg_timeout_done);
+  co::co_free(neg_co);
+
+  // 3. Suspended distinct & duplicate multi-fd waits preserve wakeup, revents expansion, and
+  // timeout clearing (zero-alloc end-to-end on epoll too).
+  pollfd dup_fds[4] = {
+      {p1[0], POLLIN, POLLIN},
+      {p1[0], POLLIN, POLLIN},
+      {p2[0], POLLIN, POLLIN},
+      {-1, POLLIN, POLLIN},
+  };
+  bool timeout_done = false;
+  auto* tco = co::co_create([&] {
+#if !defined(__APPLE__) && !defined(__FreeBSD__)
+    reject_allocations = true;
+#endif
+    int n = co::co_poll(dup_fds, 4, 5);
+    reject_allocations = false;
+    require(n == 0 && dup_fds[0].revents == 0 && dup_fds[1].revents == 0 &&
+            dup_fds[2].revents == 0 && dup_fds[3].revents == 0);
+    timeout_done = true;
+  });
+  co::co_resume(tco);
+  co::co_eventloop(stop_when_done, &timeout_done);
+  require(timeout_done);
+  co::co_free(tco);
+
+  run_suspended(
+      [&] {
+#if !defined(__APPLE__) && !defined(__FreeBSD__)
+        reject_allocations = true;
+#endif
+        int n = co::co_poll(dup_fds, 4, 500);
+        reject_allocations = false;
+        require(n == 2 && (dup_fds[0].revents & POLLIN) != 0 &&
+                (dup_fds[1].revents & POLLIN) != 0 && dup_fds[2].revents == 0 &&
+                dup_fds[3].revents == 0);
+      },
+      [&] { require(write(p1[1], "b", 1) == 1); });
+
+  // 4. Large-nfds (> 16) heap fallback still merges duplicates and expands revents accurately.
+  pollfd large_fds[18];
+  for (int i = 0; i < 16; ++i) large_fds[i] = {-1, POLLIN, POLLIN};
+  large_fds[16] = {p1[0], POLLIN, 0};
+  large_fds[17] = {p1[0], POLLIN, 0};
+  run_hooked_without_yield([&] {
+    int n = co::co_poll(large_fds, 18, 100);
+    require(n == 2 && (large_fds[16].revents & POLLIN) != 0 &&
+            (large_fds[17].revents & POLLIN) != 0 && large_fds[0].revents == 0);
+  });
+
+  close(p1[0]);
+  close(p1[1]);
+  close(p2[0]);
+  close(p2[1]);
+}
+
 static void hook_rejects_stream_rcvlowat() {
   int peer, fd;
   make_tcp_pair(peer, fd, co::co_accept);
@@ -1599,6 +1707,8 @@ int main(int argc, char** argv) {
        poll_kqueue_events_and_hup},
       {"poll", "co_poll and hooked poll reject priority waits even with ordinary readiness",
        poll_rejects_priority_wait},
+      {"poll", "small multi-fd co_poll avoids heap allocation with and without duplicates",
+       poll_multi_fd_zero_alloc},
       {"wait", "Future completed through event loop after Promise move", pending_future_eventloop},
       {"wait", "abandoned Promise wakes existing waiter", abandoned_waiting_future},
       {"future", "ready Future on main", ready_main},
